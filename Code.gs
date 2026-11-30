@@ -17,7 +17,12 @@
  */
 
 var SHEET_STOCK = 'Stock', SHEET_SHOPS = 'Shops', SHEET_LOG = 'Log', SHEET_USERS = 'Users',
-    SHEET_LOGINS = 'Logins', SHEET_TRANSFERS = 'Transfers', SHEET_REQ = 'Requests';
+    SHEET_LOGINS = 'Logins', SHEET_TRANSFERS = 'Transfers', SHEET_REQ = 'Requests',
+    SHEET_TAKES = 'StockTakes', SHEET_TAKE_LINES = 'StockTakeLines';
+var TAKE_HEAD = ['ID', 'Shop', 'Status', 'Started', 'StartedBy', 'Finished', 'FinishedBy', 'Request', 'Summary'];
+var TK = { ID: 0, SHOP: 1, STATUS: 2, START: 3, BY: 4, FIN: 5, FINBY: 6, REQ: 7, SUM: 8 };
+var TL_HEAD = ['Take', 'SKU', 'System', 'Counted', 'CheckedBy', 'CheckedAt'];
+var TL = { TAKE: 0, SKU: 1, SYS: 2, CNT: 3, BY: 4, AT: 5 };
 /*
  * Roles: Staff   = look up; Sold today is a REQUEST approved by a Manager of that shop or an Admin.
  *        Manager = record sales directly, approve Staff sales and confirm arriving transfers for their shops,
@@ -59,7 +64,9 @@ var API = {
   api_importShop: api_importShop, api_ocr: api_ocr, api_setPhoto: api_setPhoto, api_history: api_history,
   api_adjust: api_adjust, api_log: api_log, api_stockOut: api_stockOut, api_decideRequest: api_decideRequest,
   api_cancelRequest: api_cancelRequest, api_notifications: api_notifications, api_markSeen: api_markSeen,
-  api_tgStatus: api_tgStatus, api_tgLink: api_tgLink, api_tgCheck: api_tgCheck, api_tgUnlink: api_tgUnlink
+  api_tgStatus: api_tgStatus, api_tgLink: api_tgLink, api_tgCheck: api_tgCheck, api_tgUnlink: api_tgUnlink,
+  api_takeState: api_takeState, api_takeStart: api_takeStart, api_takeSave: api_takeSave, api_takeSubmit: api_takeSubmit,
+  api_takeCancel: api_takeCancel
 };
 
 function doPost(e) {
@@ -853,7 +860,7 @@ function createRequest_(u, shop, type, lines, reason) {
     if (!rows.length) throw new Error('Add at least one frame.');
     var sh = sheetOrCreate_(SHEET_REQ, REQ_HEAD);
     sh.getRange(sh.getLastRow() + 1, 1, rows.length, REQ_HEAD.length).setValues(rows);
-    var what = { SOLD: 'Sale', 'STOCK IN': 'Stock in', 'STOCK OUT': 'Stock out', ADJUST: 'Adjustment' }[type] || type;
+    var what = { SOLD: 'Sale', 'STOCK IN': 'Stock in', 'STOCK OUT': 'Stock out', ADJUST: 'Adjustment', 'STOCK TAKE': 'Stock take' }[type] || type;
     queuePush_(users_().filter(function (x) { return x.active && canDecide_(x, type, shop); }), 'Approval needed · ' + shop,
       what + ' by ' + u.name + ': ' + rows.length + ' line' + (rows.length === 1 ? '' : 's') + ' (' + id + ')');
     return { id: id, lines: rows.length, pending: true };
@@ -897,6 +904,7 @@ function api_decideRequest(auth, id, approve) {
     var t = new Date();
     if (!approve) {
       editRequest_(id, function (r) { r[R.STATUS] = 'REJECTED'; r[R.DECBY] = u.name; r[R.DECAT] = t; });
+      takeAfterRequest_(id, 'OPEN', 'Rejected by ' + u.name + ' · recount the differences and send again');
       return { id: id, status: 'REJECTED' };
     }
     var st = loadStock_(), out = [];
@@ -910,6 +918,9 @@ function api_decideRequest(auth, id, approve) {
       if (type === 'STOCK IN') out.push([t, shop, 'RECEIVE', st.rows[i][C.SKU], q, addQty_(st, i, shop, q), id, who, note]);
       else if (type === 'SOLD') out.push([t, shop, 'SOLD', st.rows[i][C.SKU], -q, addQty_(st, i, shop, -q), d.rcpt || id, who, note]);
       else if (type === 'STOCK OUT') out.push([t, shop, 'STOCK OUT', st.rows[i][C.SKU], -q, addQty_(st, i, shop, -q), id, who, note]);
+      else if (type === 'STOCK TAKE') {
+        if (q) out.push([t, shop, 'ADJUST', st.rows[i][C.SKU], q, addQty_(st, i, shop, q), id, who, note]);
+      }
       else if (type === 'ADJUST') {
         var c = st.col[shop], before = Number(st.rows[i][c]) || 0;
         if (q !== before) { st.rows[i][c] = q; out.push([t, shop, 'ADJUST', st.rows[i][C.SKU], q - before, q, id, who, note + ' (was ' + before + ')']); }
@@ -917,6 +928,7 @@ function api_decideRequest(auth, id, approve) {
       r[R.STATUS] = 'APPROVED'; r[R.DECBY] = u.name; r[R.DECAT] = t;
     });
     saveStock_(st); log_(out);
+    takeAfterRequest_(id, 'DONE', null, u.name);
     return { id: id, status: 'APPROVED', moved: out.length };
   });
 }
@@ -930,7 +942,159 @@ function api_cancelRequest(auth, id) {
       if (!u.admin && d.uid !== u.id) throw new Error('Only the person who asked can cancel this request.');
       r[R.STATUS] = 'CANCELLED'; r[R.DECBY] = u.name; r[R.DECAT] = new Date();
     });
+    takeAfterRequest_(id, 'OPEN', 'Request cancelled by ' + u.name);
     return { id: id, status: 'CANCELLED' };
+  });
+}
+
+/* ---------------- stock take ----------------
+ * One open stock take per shop. Anyone who works for the shop (Staff included) can count, at the same
+ * time on several phones: every tick or count is saved per frame, and each phone reloads the others'
+ * work. Each line remembers the system count at the moment it was checked, so sales recorded during
+ * the count don't create false differences. Sending it in turns the differences into one request for
+ * an Admin (an Admin's own stock take is applied straight away).
+ */
+function takeShop_(u, shop) {
+  if (!shops_().some(function (s) { return s.code === shop; })) throw new Error('Unknown shop ' + shop);
+  if (allowedShops_(u).indexOf(shop) < 0) throw new Error('You can only do stock takes for ' + allowedShops_(u).join(', ') + '.');
+  return shop;
+}
+function takes_() {
+  var sh = sheetOrCreate_(SHEET_TAKES, TAKE_HEAD);
+  return { sh: sh, rows: rows_(sh, TAKE_HEAD.length) };
+}
+function openTake_(T, shop) {
+  for (var i = T.rows.length - 1; i >= 0; i--) {
+    var r = T.rows[i];
+    if (String(r[TK.SHOP]) === shop && (r[TK.STATUS] === 'OPEN' || r[TK.STATUS] === 'SUBMITTED')) return i;
+  }
+  return -1;
+}
+function takeRow_(T, id) {
+  for (var i = 0; i < T.rows.length; i++) if (String(T.rows[i][TK.ID]) === id) return i;
+  throw new Error('Stock take ' + id + ' not found.');
+}
+function saveTake_(T, i) { T.sh.getRange(i + 2, 1, 1, TAKE_HEAD.length).setValues([T.rows[i]]); }
+function takeLines_(id) {
+  var sh = sheetOrCreate_(SHEET_TAKE_LINES, TL_HEAD), v = rows_(sh, TL_HEAD.length), out = {};
+  v.forEach(function (r, i) { if (String(r[TL.TAKE]) === id && r[TL.CNT] !== '' && r[TL.CNT] != null) out[String(r[TL.SKU])] = { r: r, i: i }; });
+  return { sh: sh, v: v, map: out };
+}
+function takeInfo_(r) {
+  return { id: String(r[TK.ID]), shop: String(r[TK.SHOP]), status: String(r[TK.STATUS]), started: fmt_(r[TK.START]), by: String(r[TK.BY]),
+    finished: fmt_(r[TK.FIN]), finishedBy: String(r[TK.FINBY] || ''), request: String(r[TK.REQ] || ''), summary: String(r[TK.SUM] || '') };
+}
+/** Everything a phone needs: the take, every frame the shop should have (system count now) and each frame's check. */
+function takeState_(shop) {
+  var T = takes_(), i = openTake_(T, shop), st = loadStock_(), c = st.col[shop], sys = {};
+  st.rows.forEach(function (r) { var q = Number(r[c]) || 0; if (q && r[C.SKU]) sys[String(r[C.SKU])] = q; });
+  var lines = {};
+  if (i >= 0) {
+    var L = takeLines_(String(T.rows[i][TK.ID]));
+    Object.keys(L.map).forEach(function (sku) {
+      var r = L.map[sku].r, k = st.bySku[sku];
+      lines[sku] = { sys: Number(r[TL.SYS]) || 0, counted: Number(r[TL.CNT]) || 0, by: String(r[TL.BY]), at: fmt_(r[TL.AT]), atMs: r[TL.AT] instanceof Date ? r[TL.AT].getTime() : 0 };
+      if (!(sku in sys) && k != null) sys[sku] = Number(st.rows[k][c]) || 0;
+    });
+  }
+  var past = T.rows.filter(function (r) { return String(r[TK.SHOP]) === shop && r[TK.STATUS] !== 'OPEN' && r[TK.STATUS] !== 'SUBMITTED'; })
+    .slice(-6).reverse().map(takeInfo_);
+  return { shop: shop, take: i >= 0 ? takeInfo_(T.rows[i]) : null, sys: sys, lines: lines, past: past, now: Date.now() };
+}
+function api_takeState(auth, shop) {
+  var u = checkUser_(auth);
+  return takeState_(takeShop_(u, shop));
+}
+function api_takeStart(auth, shop) {
+  var u = checkUser_(auth); shop = takeShop_(u, shop);
+  withLock_(function () {
+    var T = takes_();
+    if (openTake_(T, shop) >= 0) return;          // someone already started: join it
+    T.sh.appendRow([newId_('ST'), shop, 'OPEN', new Date(), u.name, '', '', '', '']);
+  });
+  return takeState_(shop);
+}
+/** changes: [{sku, counted}] — counted = number found on the shelf, or null to undo the check. */
+function api_takeSave(auth, id, changes) {
+  var u = checkUser_(auth);
+  return withLock_(function () {
+    var T = takes_(), ti = takeRow_(T, id), shop = takeShop_(u, String(T.rows[ti][TK.SHOP]));
+    if (T.rows[ti][TK.STATUS] !== 'OPEN') throw new Error('This stock take has already been sent in.');
+    var st = loadStock_(), c = st.col[shop], L = takeLines_(id), all = {}, t = new Date(), add = [];
+    L.v.forEach(function (r, i) { if (String(r[TL.TAKE]) === id) all[String(r[TL.SKU])] = i; });
+    (changes || []).forEach(function (ch) {
+      var sku = String(ch.sku || ''), k = st.bySku[sku];
+      if (k == null) throw new Error('Not in the stock list: ' + sku);
+      var undo = ch.counted === null || ch.counted === '' || ch.counted === undefined;
+      var n = undo ? '' : Math.round(Number(ch.counted));
+      if (!undo && (!isFinite(n) || n < 0 || n > 999)) throw new Error('Count for ' + sku + ' must be a number from 0 to 999.');
+      var row = [id, sku, Number(st.rows[k][c]) || 0, n, undo ? '' : u.name, undo ? '' : t];
+      if (all[sku] != null) { L.v[all[sku]] = row; L.sh.getRange(all[sku] + 2, 1, 1, TL_HEAD.length).setValues([row]); }
+      else if (!undo) { add.push(row); all[sku] = -1; }
+    });
+    if (add.length) L.sh.getRange(L.sh.getLastRow() + 1, 1, add.length, TL_HEAD.length).setValues(add);
+    return takeState_(shop);
+  });
+}
+function api_takeSubmit(auth, id) {
+  var u = checkUser_(auth), req = null, res;
+  res = withLock_(function () {
+    var T = takes_(), ti = takeRow_(T, id), shop = takeShop_(u, String(T.rows[ti][TK.SHOP]));
+    if (T.rows[ti][TK.STATUS] !== 'OPEN') throw new Error('This stock take has already been sent in.');
+    var S = takeState_(shop), todo = Object.keys(S.sys).filter(function (k) { return !S.lines[k] && S.sys[k] !== 0; });
+    if (todo.length) throw new Error(todo.length + ' frame' + (todo.length === 1 ? ' is' : 's are') + ' not checked yet. Tick or count every frame first (0 if missing).');
+    var diffs = Object.keys(S.lines).map(function (k) { var l = S.lines[k]; return { sku: k, qty: l.counted - l.sys, counted: l.counted, sys: l.sys }; })
+      .filter(function (d) { return d.qty; });
+    var n = Object.keys(S.lines).length, plus = 0, minus = 0;
+    diffs.forEach(function (d) { if (d.qty > 0) plus += d.qty; else minus -= d.qty; });
+    var summary = n + ' frame' + (n === 1 ? '' : 's') + ' checked · ' + (diffs.length ? diffs.length + ' different (+' + plus + ' / −' + minus + ')' : 'all correct');
+    T.rows[ti][TK.SUM] = summary; T.rows[ti][TK.FINBY] = u.name; T.rows[ti][TK.FIN] = new Date();
+    var names = {}; shops_().forEach(function (s) { names[s.code] = s.name; });
+    if (!diffs.length || u.admin) {
+      if (diffs.length) {
+        var st = loadStock_(), t = new Date(), out = [];
+        diffs.forEach(function (d) {
+          var i = st.bySku[d.sku];
+          out.push([t, shop, 'ADJUST', d.sku, d.qty, addQty_(st, i, shop, d.qty), id, u.name, 'Stock take: counted ' + d.counted + ', system was ' + d.sys]);
+        });
+        saveStock_(st); log_(out);
+      }
+      T.rows[ti][TK.STATUS] = 'DONE'; saveTake_(T, ti);
+      queuePush_(users_().filter(function (x) { return x.active && x.admin; }), '📋 Stock take done · ' + (names[shop] || shop), summary + '\nBy: ' + u.name);
+      return { id: id, status: 'DONE', summary: summary };
+    }
+    T.rows[ti][TK.STATUS] = 'SUBMITTED'; saveTake_(T, ti);
+    req = { shop: shop, diffs: diffs, summary: summary };
+    return { id: id, status: 'SUBMITTED', summary: summary };
+  });
+  if (req) {
+    var r = createRequest_(u, req.shop, 'STOCK TAKE', req.diffs.map(function (d) { return { sku: d.sku, qty: d.qty }; }),
+      'Stock take ' + id + ' · ' + req.summary);
+    withLock_(function () { var T = takes_(), ti = takeRow_(T, id); T.rows[ti][TK.REQ] = r.id; saveTake_(T, ti); });
+    res.request = r.id;
+  }
+  return res;
+}
+/** After an Admin decides a stock-take request: DONE, or back to OPEN so the shop can recount. */
+function takeAfterRequest_(reqId, status, note, who) {
+  var T = takes_();
+  T.rows.forEach(function (r, i) {
+    if (String(r[TK.REQ]) !== reqId || r[TK.STATUS] !== 'SUBMITTED') return;
+    r[TK.STATUS] = status;
+    if (status === 'OPEN') { r[TK.REQ] = ''; r[TK.SUM] = note; r[TK.FIN] = ''; r[TK.FINBY] = ''; }
+    else r[TK.SUM] = String(r[TK.SUM]) + ' · approved by ' + who;
+    saveTake_(T, i);
+  });
+}
+function api_takeCancel(auth, id) {
+  var u = checkUser_(auth);
+  return withLock_(function () {
+    var T = takes_(), ti = takeRow_(T, id), shop = takeShop_(u, String(T.rows[ti][TK.SHOP]));
+    needManager_(u, 'cancel a stock take');
+    if (T.rows[ti][TK.STATUS] !== 'OPEN') throw new Error('Only a stock take that has not been sent in can be cancelled.');
+    T.rows[ti][TK.STATUS] = 'CANCELLED'; T.rows[ti][TK.FIN] = new Date(); T.rows[ti][TK.FINBY] = u.name; T.rows[ti][TK.SUM] = 'Cancelled by ' + u.name;
+    saveTake_(T, ti);
+    return takeState_(shop);
   });
 }
 

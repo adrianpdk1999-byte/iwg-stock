@@ -80,6 +80,19 @@ All data lives in **one Google Sheet** that you own. You can open it any time to
 - **Other brands later**: add a prefix in `BRAND_PREFIX` (top of both files), e.g. `OO: 'Oakley'`. Reading those brands' codes from DOs needs a small change to the code pattern.
 - **Reading DOs depends on scan quality.** Flat, well-lit photos work best. Long DOs: upload each page as its own photo. Staff must always check the result before saving.
 
+## Monthly stock take
+
+Report → **Stock take**. Anyone who works for the shop (Staff too) can count.
+
+1. Record today's sales first, then count before opening or after closing.
+2. **Start stock take.** Others at the shop open the same page and count with you; each phone shows the others' work within a few seconds.
+3. For each frame: tap **✓** if the shelf matches the system, otherwise type how many are there (0 if missing). Every tap is saved at once, so anyone can stop and someone else can carry on later.
+4. A frame on the shelf that isn't on the list: use **Found a frame** and count it.
+5. When everything is checked, **Send to owner**. The differences go to Admin approval as one request; on approval the stock is corrected. Rejected → the stock take reopens for a recount. An Admin's own stock take is applied straight away.
+
+**Export** gives the shop's list (model, colour, size, quantity) with a ✓ beside correct frames and the counted number for the rest; before starting it's a blank paper count sheet.
+Tabs created automatically: `StockTakes` (one row per stock take) and `StockTakeLines` (every check, who and when).
+
 ## Telegram notifications (free)
 
 Telegram messages for approvals waiting, requests approved or rejected, and stock moved by others.
