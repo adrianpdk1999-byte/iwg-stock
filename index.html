@@ -133,9 +133,24 @@ h2{font-size:17px;margin:16px 0 4px}
 b.neg{color:var(--bad)}
 .spin{display:inline-block;width:16px;height:16px;border:2px solid var(--line);border-top-color:var(--accent);border-radius:50%;animation:s 0.8s linear infinite;vertical-align:-3px}
 @keyframes s{to{transform:rotate(360deg)}}
+.busy{position:fixed;inset:0;z-index:50;background:transparent;display:flex;align-items:center;justify-content:center;touch-action:none}
+.busy>div{display:none;background:var(--card);border-radius:14px;padding:16px 20px;gap:10px;align-items:center;box-shadow:0 8px 30px rgba(0,0,0,.25)}
+.busy.show{background:rgba(0,0,0,.45)}
+.busy.show>div{display:flex}
+.busy .spin{width:22px;height:22px}
+.ask{position:fixed;inset:0;z-index:60;background:rgba(0,0,0,.5);display:flex;align-items:center;justify-content:center;padding:16px}
+.ask .in{background:var(--card);border-radius:16px;padding:18px;width:100%;max-width:420px;max-height:85vh;overflow:auto}
+.ask .t{display:block;font-size:18px;margin-bottom:6px}
+.ask p{margin:6px 0 12px;color:var(--muted);word-break:break-word}
+.ask .row{margin-top:14px}
+.ask .btn{padding:14px 10px;font-size:17px}
+.asklist{border-top:1px solid var(--line);margin:8px 0}
+.asklist div{display:flex;justify-content:space-between;gap:8px;padding:8px 0;border-bottom:1px solid var(--line)}
 </style>
 </head>
 <body>
+<div id="busy" class="busy" hidden><div><span class="spin"></span><b>Please wait…</b></div></div>
+<div id="ask" class="ask" hidden></div>
 <header>
   <div class="top">
     <h1>Stock Finder</h1>
@@ -155,7 +170,7 @@ b.neg{color:var(--bad)}
 
 <script>
 /* Watchdog: a separate script, so it still runs if the main script fails. Shows the error on screen. */
-window.SF_VERSION = '2026-11-30a';
+window.SF_VERSION = '2026-12-01a';
 window.SF_ERRORS = [];
 window.addEventListener('error', function (e) {
   window.SF_ERRORS.push((e.message || 'Error') + (e.lineno ? ' (line ' + e.lineno + ')' : ''));
@@ -742,10 +757,10 @@ function tkRender(){
   if (a && (a.id==='tkFind')) return;
   render();
 }
-function tkSet(sku, counted){
+async function tkSet(sku, counted){
   const K = tk(); if (!K.st || !K.st.take || K.st.take.status!=='OPEN') return;
-  K.pending[sku] = counted; S.msg.tk = null; render();
-  clearTimeout(tkSaveTimer); tkSaveTimer = setTimeout(tkFlush, 600);
+  K.pending[sku] = counted; S.msg.tk = null;
+  await tkFlush();
 }
 async function tkFlush(){
   const K = tk(), send = Object.assign({}, K.pending), keys = Object.keys(send);
@@ -760,7 +775,7 @@ async function tkFlush(){
   tkBusy = false; tkRender();
 }
 setInterval(() => {   // see the other phones' counting
-  if (document.visibilityState==='visible' && S.auth && S.tab==='report' && S.rep==='take' && S.tk && S.tk.st && S.tk.st.take && !tkBusy && !Object.keys(S.tk.pending).length) tkLoad();
+  if (!BUSY && document.visibilityState==='visible' && S.auth && S.tab==='report' && S.rep==='take' && S.tk && S.tk.st && S.tk.st.take && !tkBusy && !Object.keys(S.tk.pending).length) tkLoad();
 }, 12000);
 function tkFindList(){
   const K = tk(), v = (K.find||'').trim(); if (v.length < 3) return '';
@@ -953,25 +968,23 @@ async function submit(k, fn, args, okText){
 }
 
 /* ---------- events ---------- */
-document.addEventListener('click', async e => {
-  const t = e.target.closest('[data-act],[data-open],[data-tab],[data-pick]');
-  if (!t) return;
+async function handleClick(e, t){
   if (t.dataset.tab){ e.preventDefault(); S.tab = t.dataset.tab; S.msg = {}; render(); window.scrollTo(0, 0); if (S.tab==='more') tgRefresh(); return; }
   if (t.dataset.open){ e.preventDefault(); openItem(t.dataset.open); return; }
   if (t.dataset.pick && t.dataset.k==='adj'){ const sk = t.dataset.pick; if (!S.lines.adj.some(l => l.sku===sk)) S.lines.adj.unshift({sku:sk, count:''}); saveLines('adj'); render(); setTimeout(() => $('#add') && $('#add').focus(), 0); return; }
   if (t.dataset.pick){ addLine(t.dataset.k, S.bySku[t.dataset.pick], 1); render(); setTimeout(() => $('#add') && $('#add').focus(), 0); return; }
   const a = t.dataset.act, k = t.dataset.k, i = +t.dataset.i;
-  if (a==='link') return; // let the browser open the link
+  if (a==='link'){ window.open(t.href, '_blank', 'noopener'); return; }
   if (a==='brand'){ S.brand = t.dataset.b; S.page = 1; render(); return; }
   if (a==='io'){ S.io = t.dataset.v; S.msg = {}; render(); return; }
   if (a==='saveOut'){
-    if (!confirm(isMgr() ? `Send this stock-out to the owner for approval?` : `Remove these frames from ${shopName(S.shop)} stock?\nReason: ${S.outReason}`)) return;
+    if (!await ask(isMgr() ? `Send this stock-out to the owner for approval?` : `Remove these frames from ${shopName(S.shop)} stock?\nReason: ${S.outReason}`)) return;
     return submit('out', 'api_stockOut', [S.auth, linesForServer('out'), S.outReason + (S.note ? ' · ' + S.note : ''), S.shop],
       r => r.pending ? `Sent for approval: ${r.id} (${r.lines} line(s)).` : `Removed ${r.saved} line(s) from stock.`);
   }
   if (['rqApprove','rqReject','rqCancel'].includes(a)){
     const id = t.dataset.id;
-    if (!confirm({rqApprove:`Approve ${id}? Stock changes now.`, rqReject:`Reject ${id}?`, rqCancel:`Cancel your request ${id}?`}[a])) return;
+    if (!await ask({rqApprove:`Approve ${id}? Stock changes now.`, rqReject:`Reject ${id}?`, rqCancel:`Cancel your request ${id}?`}[a])) return;
     S.busy = true; render();
     try {
       if (a==='rqCancel') await call('api_cancelRequest', S.auth, id); else await call('api_decideRequest', S.auth, id, a==='rqApprove');
@@ -980,23 +993,23 @@ document.addEventListener('click', async e => {
     } catch(err){ S.msg.rq = S.msg.out = S.msg.recv = S.msg.adj = {t:'err', s:err.message}; }
     S.busy = false; render(); return;
   }
-  if (a==='bell'){ openNotif(); return; }
+  if (a==='bell'){ await openNotif(); return; }
   if (a==='notifGo'){ $('#sheet').innerHTML = ''; S.tab = 'report'; S.rep = 'requests'; render(); return; }
   if (a==='rep'){ S.rep = t.dataset.r; S.msg = {}; render(); return; }
-  if (a==='tkStart'){ if (!confirm('Start a stock take for ' + shopName(tk().shop) + '? Everyone at this shop can count with you on their own phones.')) return;
+  if (a==='tkStart'){ if (!await ask('Start a stock take for ' + shopName(tk().shop) + '? Everyone at this shop can count with you on their own phones.')) return;
     S.busy = true; render(); try { tk().st = await call('api_takeStart', S.auth, tk().shop); tk().filter = 'todo'; } catch(err){ S.msg.tk = {t:'err', s:err.message}; } S.busy = false; render(); return; }
-  if (a==='tkOk'){ const l = tkLine(t.dataset.sku); tkSet(t.dataset.sku, l && l.counted===tkSys(t.dataset.sku) ? null : tkSys(t.dataset.sku)); return; }
-  if (a==='tkUndo'){ tkSet(t.dataset.sku, null); return; }
+  if (a==='tkOk'){ const l = tkLine(t.dataset.sku); await tkSet(t.dataset.sku, l && l.counted===tkSys(t.dataset.sku) ? null : tkSys(t.dataset.sku)); return; }
+  if (a==='tkUndo'){ await tkSet(t.dataset.sku, null); return; }
   if (a==='tkFilter'){ tk().filter = t.dataset.f; render(); return; }
   if (a==='tkAddSku'){ const K = tk(); if (!K.extra.includes(t.dataset.sku)) K.extra.unshift(t.dataset.sku); K.find = ''; K.filter = 'todo'; render(); return; }
-  if (a==='tkExport'){ tkExport().catch(err => { S.msg.tk = {t:'err', s:'Export failed: ' + err.message}; render(); }); return; }
-  if (a==='tkRefresh'){ tkLoad(); return; }
+  if (a==='tkExport'){ await tkExport().catch(err => { S.msg.tk = {t:'err', s:'Export failed: ' + err.message}; render(); }); return; }
+  if (a==='tkRefresh'){ await tkLoad(); return; }
   if (a==='tkSubmit' || a==='tkCancel'){
     const K = tk(), n = tkCounts();
-    const ask = a==='tkCancel' ? 'Cancel this stock take? Everything counted so far is thrown away.'
+    const question = a==='tkCancel' ? 'Cancel this stock take? Everything counted so far is thrown away.'
       : isAdmin() ? `Finish the stock take? ${n.diff ? n.diff + ' difference' + (n.diff===1?'':'s') + ' will be applied to the stock now.' : 'Everything matches.'}`
       : `Send the stock take? ${n.diff ? n.diff + ' difference' + (n.diff===1?'':'s') + ' go to the owner for approval.' : 'Everything matches.'}`;
-    if (!confirm(ask)) return;
+    if (!await ask(question)) return;
     S.busy = true; render();
     try { await tkFlush();
       if (a==='tkCancel'){ K.st = await call('api_takeCancel', S.auth, K.st.take.id); S.msg.tk = {t:'ok', s:'Stock take cancelled.'}; }
@@ -1016,7 +1029,7 @@ document.addEventListener('click', async e => {
   if (a==='toAdj'){ const sk = t.dataset.sku; if (!S.lines.adj.some(l => l.sku===sk)) S.lines.adj.unshift({sku:sk, count:''}); saveLines('adj'); $('#sheet').innerHTML = ''; S.tab = 'report'; S.rep = 'adjust'; render(); return; }
   if (a==='saveAdj'){
     const sh = S.adjShop, L = S.lines.adj.filter(l => S.bySku[l.sku] && l.count !== '' && l.count != null && +l.count !== (S.bySku[l.sku].qty[sh]||0));
-    if (!confirm(`Save ${L.length} adjustment(s) at ${shopName(sh)}?\nReason: ${S.adjReason}`)) return;
+    if (!await ask(`Save ${L.length} adjustment(s) at ${shopName(sh)}?\nReason: ${S.adjReason}`)) return;
     S.busy = true; S.msg.adj = null; render();
     try {
       const r = await call('api_adjust', S.auth, sh, L.map(l => ({sku:l.sku, count:+l.count})), S.adjReason + (S.adjNote ? ' · ' + S.adjNote : ''));
@@ -1057,7 +1070,7 @@ document.addEventListener('click', async e => {
     S.busy = false; render(); return;
   }
   if (a==='tgUnlink'){
-    if (!confirm('Stop Telegram notifications for ' + S.auth.name + '?')) return;
+    if (!await ask('Stop Telegram notifications for ' + S.auth.name + '?')) return;
     try { await call('api_tgUnlink', S.auth); S.tg = Object.assign(S.tg || {}, {linked: false}); S.tgUrl = null; S.msg.tg = {t:'ok', s:'Telegram notifications are off.'}; }
     catch(err){ S.msg.tg = {t:'err', s:err.message}; }
     render(); return;
@@ -1071,9 +1084,9 @@ document.addEventListener('click', async e => {
   if (a==='logout'){ unlinkPush(); if (S.auth) call('api_logout', S.auth).catch(() => {}); S.notif = null; S.tg = null; S.tgUrl = null; S.tk = null; S.auth = null; S.data = null; S.imp = null; store.set('sf_auth2', null); store.set('sf_shop', ''); render(); return; }
   if (['approve','reject','received','cancelX'].includes(a)){
     const id = t.dataset.id;
-    const ask = {approve:'Approve transfer ' + id + '? The frames come off the sending shop now.', reject:'Reject transfer ' + id + '?',
+    const question = {approve:'Approve transfer ' + id + '? The frames come off the sending shop now.', reject:'Reject transfer ' + id + '?',
       received:'Confirm the frames in ' + id + ' have arrived? They will be added to the receiving shop.', cancelX:'Cancel request ' + id + '?'}[a];
-    if (!confirm(ask)) return;
+    if (!await ask(question)) return;
     S.busy = true; render();
     try {
       if (a==='approve' || a==='reject') await call('api_decideTransfer', S.auth, id, a==='approve');
@@ -1096,7 +1109,7 @@ document.addEventListener('click', async e => {
     if (badNewLines('sold')){ S.msg.sold = {t:'err', s:'New item lines need at least a model, e.g. RB2140.'}; return render(); }
     const n = L.reduce((x, l) => x + (+l.qty||0), 0), groups = {};
     L.forEach((l, i) => { const r = String(l.rcpt).trim(); (groups[r] = groups[r] || []).push(i); });
-    if (!confirm(`Deduct ${n} frame(s) sold today from ${shopName(S.shop)}?\n${Object.keys(groups).length} receipt(s): ${Object.keys(groups).join(', ')}`)) return;
+    if (!await ask(`Deduct ${n} frame(s) sold today from ${shopName(S.shop)}?\n${Object.keys(groups).length} receipt(s): ${Object.keys(groups).join(', ')}`)) return;
     S.busy = true; S.msg.sold = null; render();
     const all = linesForServer('sold'); let saved = 0, done = [], sentIds = [];
     try {
@@ -1115,12 +1128,12 @@ document.addEventListener('click', async e => {
     S.busy = false; render(); return;
   }
   if (a==='saveRecv'){
-    if (!confirm(`Add these frames to ${shopName(S.shop)} stock?`)) return;
+    if (!await ask(`Add these frames to ${shopName(S.shop)} stock?`)) return;
     return submit('recv', 'api_receive', [S.auth, linesForServer('recv'), S.ref, S.shop], r => r.pending ? `Sent for approval: ${r.id} (${r.lines} line(s)). Stock changes when the owner approves.` : `Added ${r.saved} line(s) to stock.`);
   }
   if (a==='saveXfer'){
     if (!S.toShop){ S.msg.xfer = {t:'err', s:'Choose the shop you are sending to.'}; return render(); }
-    if (!confirm(`Ask the owner to approve sending these frames from ${shopName(S.shop)} to ${shopName(S.toShop)}?`)) return;
+    if (!await ask(`Ask the owner to approve sending these frames from ${shopName(S.shop)} to ${shopName(S.toShop)}?`)) return;
     return submit('xfer', 'api_requestTransfer', [S.auth, S.toShop, linesForServer('xfer'), S.note, S.shop], r => `Request ${r.id} sent for approval (${r.lines} line(s)).`);
   }
   if (a==='ocr'){
@@ -1151,16 +1164,95 @@ document.addEventListener('click', async e => {
   if (a==='showOcr'){ $('#sheet').innerHTML = `<div class="sheet" data-act="close"><div class="in"><div class="row" style="justify-content:space-between"><b>Scanned text</b><button class="x" data-act="close">×</button></div><textarea readonly style="min-height:60vh">${esc(S.ocrText)}</textarea></div></div>`; return; }
   if (a==='doImport'){
     const shop = $('#impShop').value, p = importParse();
-    if (!confirm(`REPLACE all ${shopName(shop)} stock with ${p.units} frames (${p.lines.length} SKUs) from ${S.imp.file}?`)) return;
+    if (!await ask(`REPLACE all ${shopName(shop)} stock with ${p.units} frames (${p.lines.length} SKUs) from ${S.imp.file}?`)) return;
     store.set('sf_map_' + shop, {headRow:S.imp.headRow, map:S.imp.map});
     S.busy = true; render();
     try { const r = await call('api_importShop', S.auth, shop, p.lines, S.imp.file); await loadData(); S.imp = null; S.msg.imp = {t:'ok', s:`${shopName(shop)}: loaded ${r.saved} SKUs.`}; }
     catch(err){ S.msg.imp = {t:'err', s:'Import failed: ' + err.message}; }
     S.busy = false; render(); return;
   }
-});
+}
 
 let suggTimer;
+/* ---------- confirm box + loading cover: every action asks first, then the screen waits ---------- */
+let BUSY = false, busyTimer = null;
+function busyOn(text){
+  BUSY = true; const b = $('#busy'); b.querySelector('b').textContent = text || 'Please wait…';
+  clearTimeout(busyTimer); b.hidden = false; b.classList.remove('show'); busyTimer = setTimeout(() => b.classList.add('show'), 120);
+}
+function busyOff(){ BUSY = false; clearTimeout(busyTimer); const b = $('#busy'); b.hidden = true; b.classList.remove('show'); }
+/** In-app "Are you sure?" box. Resolves true (Yes) or false. Shown above the loading cover. */
+var ask = function (text, details, yes){
+  return new Promise(done => {
+    const box = $('#ask'), cover = $('#busy'), wasBusy = !cover.hidden;
+    if (wasBusy) cover.hidden = true;
+    const [title, ...rest] = String(text).split('\n');
+    box.innerHTML = `<div class="in" role="dialog" aria-modal="true"><b class="t">${esc(title)}</b>
+      ${rest.length ? `<p>${rest.map(esc).join('<br>')}</p>` : ''}${details || ''}
+      <div class="row"><button class="btn alt grow" data-ask="0">Cancel</button><button class="btn grow" data-ask="1">${esc(yes || 'Yes')}</button></div></div>`;
+    box.hidden = false;
+    box.onclick = ev => { const k = ev.target.closest('[data-ask]'); if (!k) return; ev.stopPropagation();
+      box.hidden = true; box.innerHTML = ''; if (wasBusy) cover.hidden = false; done(k.dataset.ask === '1'); };
+  });
+};
+const skuList = lines => `<div class="asklist">${lines.map(l => `<div><span class="sku">${dotSku(l.sku)}</span><b>${l.txt}</b></div>`).join('')}</div>`;
+/** The question for buttons that don't already ask inside their own code. null = no question. */
+function questionFor(a, t){
+  const sku = t.dataset.sku, nm = sku ? sku : '';
+  if (t.dataset.tab || t.dataset.open || t.dataset.pick) return null;      // moving around / picking into a list
+  const q = {
+    bell: ['Open notifications?'],
+    refresh: ['Reload the latest stock?'],
+    link: ['Open the product page on the internet?'],
+    logout: ['Log out ' + (S.auth ? S.auth.name : '') + '?'],
+    exStock: ['Download the stock Excel file?'], exAct: ['Download the activity Excel file?'],
+    tkExport: ['Download the stock take Excel file?\n' + (S.tk ? shopName(S.tk.shop) : '')],
+    tkRefresh: ['Reload the stock take?'],
+    tkAddSku: ['Add this frame to the stock take?\n' + nm],
+    tkUndo: ['Undo the check for this frame?\n' + nm, null, 'Undo'],
+    del: ['Remove this line from the list?'],
+    toSold: ['Add to Sold today?\n' + nm], toXfer: ['Add to a transfer?\n' + nm], toAdj: ['Add to Adjust?\n' + nm],
+    pushOn: ['Turn on phone notifications for ' + (S.auth ? S.auth.name : '') + '?'],
+    tgLink: ['Open Telegram to connect ' + (S.auth ? S.auth.name : '') + '?'],
+    tgCheck: ['Check the Telegram connection?'],
+    ocr: ['Read the delivery order photo?'],
+    notifGo: ['Open the approvals list?'],
+  }[a];
+  if (a==='tkOk'){
+    const l = tkLine(sku), sys = tkSys(sku);
+    return l && l.counted===sys ? ['Undo ✓ for this frame?\n' + sku, null, 'Undo'] : ['Shelf has ' + sys + ', same as the system?\n' + sku, null, '✓ Correct'];
+  }
+  if (a==='rqApprove' || a==='rqReject'){    // the code below asks; add the details to its question
+    const g = requestGroups().find(x => x.id===t.dataset.id);
+    if (g) PEND_DETAILS = skuList(g.lines.map(l => ({sku:l.sku, txt: g.type==='STOCK TAKE' ? (l.qty>0?'+':'−') + Math.abs(l.qty) : g.type==='ADJUST' ? '→ ' + l.qty : (g.type==='SOLD'||g.type==='STOCK OUT' ? '−' : '+') + l.qty})));
+    return null;
+  }
+  if (['approve','reject','received','cancelX'].includes(a)){
+    const g = transferGroups().find(x => x.id===t.dataset.id);
+    if (g) PEND_DETAILS = skuList(g.lines.map(l => ({sku:l.sku, txt:'× ' + l.qty})));
+    return null;
+  }
+  return q || null;
+}
+let PEND_DETAILS = '';
+const _ask = ask;
+ask = (text, details, yes) => { const d = details || PEND_DETAILS; PEND_DETAILS = ''; return _ask(text, d, yes); };
+const NO_WAIT = new Set(['brand','branch','shopPanel','pg','close','io','rep','tkFilter','exAll','exNone','actShow','showOcr','inc','dec','addnew']);
+document.addEventListener('click', async e => {
+  if (e.target.closest('#ask')) return;
+  const t = e.target.closest('[data-act],[data-open],[data-tab],[data-pick]');
+  if (BUSY){ if (!e.isTrusted && !t) return;    // the page's own clicks (e.g. starting the Excel download) still work
+    e.preventDefault(); e.stopPropagation(); return; }
+  if (!t) return;
+  const a = t.dataset.act;
+  if (a==='link') e.preventDefault();
+  const q = a ? questionFor(a, t) : null;
+  if (q){ e.preventDefault(); if (!await ask(q[0], q[1], q[2])) { PEND_DETAILS = ''; return; } }
+  const wait = !(a && NO_WAIT.has(a)) ;
+  if (wait) busyOn(a==='bell' ? 'Loading notifications…' : a==='login' ? 'Logging in…' : /^(ex|tkExport)/.test(a||'') ? 'Preparing the file…' : 'Please wait…');
+  try { await handleClick(e, t); } catch(err){ console.error(err); }
+  finally { if (wait) busyOff(); }
+}, true);
 document.addEventListener('input', e => {
   const t = e.target;
   if (t.id==='q'){ S.q = t.value; S.page = 1; renderResults(); return; }
@@ -1198,11 +1290,17 @@ document.addEventListener('change', async e => {
   if (t.id==='actShop'){ S.shop = t.value; store.set('sf_shop', S.shop); render(); }
   if (t.id==='tkShop'){ tk().shop = t.value; tk().st = null; tk().extra = []; render(); }
   if (t.dataset.tk){ const v = t.value.trim(); if (v==='') return; const n = parseInt(v, 10);
-    if (!(n >= 0 && n <= 999)){ S.msg.tk = {t:'err', s:'Type how many are on the shelf (0 if missing).'}; render(); return; } tkSet(t.dataset.tk, n); }
+    if (!(n >= 0 && n <= 999)){ S.msg.tk = {t:'err', s:'Type how many are on the shelf (0 if missing).'}; render(); return; }
+    const sys = tkSys(t.dataset.tk);
+    if (!await ask(`Shelf has ${n}${n===sys ? ' (same as the system)' : ` (system ${sys}, ${n-sys>0?'+':'−'}${Math.abs(n-sys)})`}?\n${t.dataset.tk}`, null, 'Save count')){ t.value = ''; return; }
+    busyOn('Saving…'); try { await tkSet(t.dataset.tk, n); } finally { busyOff(); } }
   if (t.id==='photo' && t.files[0]){
+    if (!await ask('Upload this photo?\n' + t.dataset.sku, null, 'Upload')){ t.value = ''; return; }
+    busyOn('Uploading photo…');
     $('#photoMsg').innerHTML = '<p class="muted"><span class="spin"></span> Uploading…</p>';
     try { await call('api_setPhoto', S.auth, t.dataset.sku, await imageB64(t.files[0], 1000, 0.82), 'image/jpeg'); await loadData(); openItem(t.dataset.sku); }
     catch(err){ $('#photoMsg').innerHTML = `<div class="msg err">${esc(err.message)}</div>`; }
+    finally { busyOff(); }
   }
   if (t.id==='impFile' && t.files[0]){
     try { await readImportFile(t.files[0]); S.msg.imp = null; } catch(err){ S.msg.imp = {t:'err', s:'Could not read file: ' + err.message}; }
