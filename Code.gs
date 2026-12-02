@@ -686,15 +686,23 @@ function api_receiveTransfer(auth, id) {
 }
 
 /** The sending shop withdraws a request before it is approved. */
-function api_cancelTransfer(auth, id) {
+function api_cancelTransfer(auth, id, reason) {
   var u = checkUser_(auth);
-  return withLock_(function () {
+  reason = String(reason || '').trim().slice(0, 300);
+  if (!reason) throw new Error('Give a reason for cancelling the transfer.');
+  var info = null;
+  var res = withLock_(function () {
     editTransfer_(id, 'PENDING', function (r) {
       if (allowedShops_(u).indexOf(String(r[T.FROM])) < 0) throw new Error('Only the sending shop can cancel this request.');
       r[T.STATUS] = 'CANCELLED'; r[T.APPBY] = u.name; r[T.APPAT] = new Date();
+      r[T.NOTE] = (r[T.NOTE] ? r[T.NOTE] + ' · ' : '') + 'Cancelled: ' + reason;
+      info = info || { from: String(r[T.FROM]), to: String(r[T.TO]) };
     });
     return { id: id, status: 'CANCELLED' };
   });
+  if (info) queuePush_(users_().filter(function (x) { return x.active && x.admin; }), 'Transfer cancelled · ' + info.from + ' → ' + info.to,
+    id + ' cancelled by ' + u.name + '\nReason: ' + reason);
+  return res;
 }
 
 /** Admin: replace one shop's whole stock with a POS export (stock count). */

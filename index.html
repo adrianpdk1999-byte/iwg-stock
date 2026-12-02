@@ -170,7 +170,7 @@ b.neg{color:var(--bad)}
 
 <script>
 /* Watchdog: a separate script, so it still runs if the main script fails. Shows the error on screen. */
-window.SF_VERSION = '2026-12-01a';
+window.SF_VERSION = '2026-12-02a';
 window.SF_ERRORS = [];
 window.addEventListener('error', function (e) {
   window.SF_ERRORS.push((e.message || 'Error') + (e.lineno ? ' (line ' + e.lineno + ')' : ''));
@@ -1085,13 +1085,14 @@ async function handleClick(e, t){
   if (['approve','reject','received','cancelX'].includes(a)){
     const id = t.dataset.id;
     const question = {approve:'Approve transfer ' + id + '? The frames come off the sending shop now.', reject:'Reject transfer ' + id + '?',
-      received:'Confirm the frames in ' + id + ' have arrived? They will be added to the receiving shop.', cancelX:'Cancel request ' + id + '?'}[a];
-    if (!await ask(question)) return;
+      received:'Confirm the frames in ' + id + ' have arrived? They will be added to the receiving shop.', cancelX:'Cancel transfer request ' + id + '?'}[a];
+    const answer = await ask(question, null, a==='cancelX' ? 'Cancel transfer' : null, a==='cancelX' ? 'Reason for cancelling' : null);
+    if (!answer) return;
     S.busy = true; render();
     try {
       if (a==='approve' || a==='reject') await call('api_decideTransfer', S.auth, id, a==='approve');
       if (a==='received') await call('api_receiveTransfer', S.auth, id);
-      if (a==='cancelX') await call('api_cancelTransfer', S.auth, id);
+      if (a==='cancelX') await call('api_cancelTransfer', S.auth, id, answer);
       await loadData();
       S.msg.xferAct = {t:'ok', s:{approve:'Approved: ' + id + ' is now in transit.', reject:'Rejected ' + id + '.', received:'Received: stock added.', cancelX:'Request cancelled.'}[a]};
     } catch(err){ S.msg.xferAct = {t:'err', s:err.message}; }
@@ -1182,17 +1183,24 @@ function busyOn(text){
 }
 function busyOff(){ BUSY = false; clearTimeout(busyTimer); const b = $('#busy'); b.hidden = true; b.classList.remove('show'); }
 /** In-app "Are you sure?" box. Resolves true (Yes) or false. Shown above the loading cover. */
-var ask = function (text, details, yes){
+var ask = function (text, details, yes, field){
   return new Promise(done => {
     const box = $('#ask'), cover = $('#busy'), wasBusy = !cover.hidden;
     if (wasBusy) cover.hidden = true;
     const [title, ...rest] = String(text).split('\n');
     box.innerHTML = `<div class="in" role="dialog" aria-modal="true"><b class="t">${esc(title)}</b>
       ${rest.length ? `<p>${rest.map(esc).join('<br>')}</p>` : ''}${details || ''}
-      <div class="row"><button class="btn alt grow" data-ask="0">Cancel</button><button class="btn grow" data-ask="1">${esc(yes || 'Yes')}</button></div></div>`;
+      ${field ? `<label for="askIn">${esc(field)} <b style="color:var(--bad)">*</b></label><textarea id="askIn" maxlength="300" style="min-height:70px;font:inherit"></textarea><div id="askErr"></div>` : ''}
+      <div class="row"><button class="btn alt grow" data-ask="0">${field ? 'Go back' : 'Cancel'}</button><button class="btn grow" data-ask="1">${esc(yes || 'Yes')}</button></div></div>`;
     box.hidden = false;
+    if (field) setTimeout(() => $('#askIn') && $('#askIn').focus(), 50);
     box.onclick = ev => { const k = ev.target.closest('[data-ask]'); if (!k) return; ev.stopPropagation();
-      box.hidden = true; box.innerHTML = ''; if (wasBusy) cover.hidden = false; done(k.dataset.ask === '1'); };
+      let val = true;
+      if (field && k.dataset.ask === '1'){
+        val = $('#askIn').value.trim();
+        if (!val){ $('#askErr').innerHTML = `<div class="msg err">${esc(field)} is required.</div>`; $('#askIn').focus(); return; }
+      }
+      box.hidden = true; box.innerHTML = ''; if (wasBusy) cover.hidden = false; done(k.dataset.ask === '1' ? val : false); };
   });
 };
 const skuList = lines => `<div class="asklist">${lines.map(l => `<div><span class="sku">${dotSku(l.sku)}</span><b>${l.txt}</b></div>`).join('')}</div>`;
@@ -1236,7 +1244,7 @@ function questionFor(a, t){
 }
 let PEND_DETAILS = '';
 const _ask = ask;
-ask = (text, details, yes) => { const d = details || PEND_DETAILS; PEND_DETAILS = ''; return _ask(text, d, yes); };
+ask = (text, details, yes, field) => { const d = details || PEND_DETAILS; PEND_DETAILS = ''; return _ask(text, d, yes, field); };
 const NO_WAIT = new Set(['brand','branch','shopPanel','pg','close','io','rep','tkFilter','exAll','exNone','actShow','showOcr','inc','dec','addnew']);
 document.addEventListener('click', async e => {
   if (e.target.closest('#ask')) return;
