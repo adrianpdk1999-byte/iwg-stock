@@ -125,6 +125,17 @@ h2{font-size:17px;margin:16px 0 4px}
 .tkrow.diff{background:var(--warn-bg);margin:0 -8px;padding:10px 8px;border-radius:8px}
 .tkrow .act{display:flex;gap:6px;align-items:center}
 .tkrow .act input{width:64px;text-align:center;padding:8px 4px}
+.tkrow .step{display:flex;align-items:center;border:1px solid var(--line);border-radius:10px;overflow:hidden;background:var(--card)}
+.tkrow .step button{width:36px;height:40px;border:0;background:var(--chip);font-size:20px;font-weight:800;color:var(--ink)}
+.tkrow .step b{min-width:30px;text-align:center;font-size:17px}
+.tkrow .step b.chg{color:var(--warn)}
+.tkrow .tick.save{width:auto;padding:0 10px;font-size:15px;border-color:var(--warn);color:var(--warn)}
+.tkrow.flash{animation:rowok .38s ease}
+.tick.pop{animation:tickpop .38s ease;background:var(--ok)!important;color:var(--card)!important;border-color:var(--ok)!important}
+@keyframes tickpop{0%{transform:scale(1)}45%{transform:scale(1.35)}100%{transform:scale(1)}}
+@keyframes rowok{0%{background:transparent}40%{background:var(--ok-bg)}100%{background:var(--ok-bg);opacity:.6}}
+.savenote{font-size:12px;font-weight:700;color:var(--muted)}.savenote.ok{color:var(--ok)}.savenote.bad{color:var(--bad)}
+.tkrow{grid-template-columns:1fr}.tkrow .act{justify-content:flex-end}
 .tkrow .tick{width:44px;height:40px;border-radius:10px;border:2px solid var(--ok);background:var(--card);color:var(--ok);font-size:20px;font-weight:800}
 .tkrow.ok .tick{background:var(--ok);color:var(--card)}
 .tkrow .sys{font-size:13px;color:var(--muted)}
@@ -170,7 +181,7 @@ b.neg{color:var(--bad)}
 
 <script>
 /* Watchdog: a separate script, so it still runs if the main script fails. Shows the error on screen. */
-window.SF_VERSION = '2026-12-02a';
+window.SF_VERSION = '2026-12-03a';
 window.SF_ERRORS = [];
 window.addEventListener('error', function (e) {
   window.SF_ERRORS.push((e.message || 'Error') + (e.lineno ? ' (line ' + e.lineno + ')' : ''));
@@ -720,7 +731,7 @@ async function exportActivity(){
 /* ---------- stock take ---------- */
 let tkTimer = null, tkSaveTimer = null, tkBusy = false;
 function tk(){
-  if (!S.tk) S.tk = {shop: (myShopCodes().includes(S.shop) ? S.shop : myShopCodes()[0]) || S.auth.shop, st: null, pending: {}, extra: [], filter: 'todo', q: '', find: ''};
+  if (!S.tk) S.tk = {shop: (myShopCodes().includes(S.shop) ? S.shop : myShopCodes()[0]) || S.auth.shop, st: null, pending: {}, draft: {}, extra: [], q: '', find: '', save: ''};
   return S.tk;
 }
 const tkSys = sku => { const K = tk(), v = K.st && K.st.sys[sku]; if (v != null) return v; const it = S.bySku[sku]; return it ? (it.qty[K.shop]||0) : 0; };
@@ -757,10 +768,16 @@ function tkRender(){
   if (a && (a.id==='tkFind')) return;
   render();
 }
-async function tkSet(sku, counted){
+/** Number shown between − and +: what this phone is changing, else the saved count, else the system count. */
+function tkShown(sku){
+  const K = tk(); if (sku in K.draft) return K.draft[sku];
+  const l = tkLine(sku); return l ? l.counted : Math.max(0, tkSys(sku));
+}
+/** Saves in the background (no cover, no question); a note at the top shows Saving… / All saved / error. */
+function tkSet(sku, counted){
   const K = tk(); if (!K.st || !K.st.take || K.st.take.status!=='OPEN') return;
-  K.pending[sku] = counted; S.msg.tk = null;
-  await tkFlush();
+  K.pending[sku] = counted; K.save = 'saving'; S.msg.tk = null; render();
+  clearTimeout(tkSaveTimer); tkSaveTimer = setTimeout(tkFlush, 400);
 }
 async function tkFlush(){
   const K = tk(), send = Object.assign({}, K.pending), keys = Object.keys(send);
@@ -770,8 +787,8 @@ async function tkFlush(){
   try {
     const st = await call('api_takeSave', S.auth, K.st.take.id, keys.map(k => ({sku:k, counted:send[k]})));
     keys.forEach(k => { if (K.pending[k]===send[k]) delete K.pending[k]; });
-    K.st = st;
-  } catch(e){ keys.forEach(k => { if (K.pending[k]===send[k]) delete K.pending[k]; }); S.msg.tk = {t:'err', s:'Not saved: ' + e.message}; await tkLoad(true); }
+    K.st = st; K.save = Object.keys(K.pending).length ? 'saving' : 'saved';
+  } catch(e){ keys.forEach(k => { if (K.pending[k]===send[k]) delete K.pending[k]; }); K.save = 'error'; S.msg.tk = {t:'err', s:'Not saved: ' + e.message + ' Check those frames again.'}; await tkLoad(true); }
   tkBusy = false; tkRender();
 }
 setInterval(() => {   // see the other phones' counting
@@ -785,13 +802,16 @@ function tkFindList(){
     <button class="btn alt small" data-act="tkAddSku" data-sku="${esc(it.sku)}">Add</button></div>`).join('') : '<p class="muted">No other frame matches. New models are added with Stock in first.</p>';
 }
 function tkRow(sku){
-  const l = tkLine(sku), sys = tkSys(sku), it = S.bySku[sku] || {}, okk = l && l.counted===sys, open = tk().st.take.status==='OPEN';
+  const K = tk(), l = tkLine(sku), sys = tkSys(sku), it = S.bySku[sku] || {}, okk = l && l.counted===sys, open = K.st.take.status==='OPEN';
+  const v = tkShown(sku), changed = l ? (sku in K.draft && K.draft[sku] !== l.counted) : v !== Math.max(0, sys);
   const info = l ? (okk ? `✓ correct · ${esc(l.by)} ${esc(l.at)}` : `<b>counted ${l.counted}</b> (system ${sys}, ${l.counted-sys>0?'+':'−'}${Math.abs(l.counted-sys)}) · ${esc(l.by)} ${esc(l.at)}`) : '';
+  const S_ = esc(sku);
   return `<div class="tkrow ${l ? (okk ? 'ok' : 'diff') : ''}">
-    <div><div class="sku">${dotSku(sku)}</div><div class="sys">${esc(it.desc || it.brand || '')} · system <b class="${sys<0?'neg':''}">${sys}</b></div>${info ? `<div class="muted">${info}</div>` : ''}</div>
-    ${open ? `<div class="act"><button class="tick" data-act="tkOk" data-sku="${esc(sku)}" title="Correct: ${sys} on the shelf" aria-label="Correct">✓</button>
-      <input type="number" inputmode="numeric" min="0" max="999" placeholder="qty" data-tk="${esc(sku)}" value="${l && !okk ? l.counted : ''}" aria-label="Count on shelf">
-      ${l ? `<button class="x" data-act="tkUndo" data-sku="${esc(sku)}" title="Undo" aria-label="Undo">↺</button>` : ''}</div>` : ''}</div>`;
+    <div class="who"><div class="sku">${dotSku(sku)}</div><div class="sys">${esc(it.desc || it.brand || '')} · system <b class="${sys<0?'neg':''}">${sys}</b></div>${info ? `<div class="muted">${info}</div>` : ''}</div>
+    ${open ? `<div class="act">
+      <div class="step"><button data-act="tkDec" data-sku="${S_}" aria-label="One less">−</button><b class="${v!==sys?'chg':''}">${v}</b><button data-act="tkInc" data-sku="${S_}" aria-label="One more">+</button></div>
+      <button class="tick ${changed ? 'save' : ''}" data-act="tkOk" data-sku="${S_}" aria-label="${changed ? 'Save ' + v : 'Correct'}">${changed ? 'Save' : '✓'}</button>
+      ${l ? `<button class="x" data-act="tkUndo" data-sku="${S_}" title="Back to To check" aria-label="Undo">↺</button>` : ''}</div>` : ''}</div>`;
 }
 function takeView(){
   const K = tk(), shops = myShops();
@@ -807,23 +827,28 @@ function takeView(){
   if (T.status==='SUBMITTED') return head + `<div class="card"><b>Waiting for the owner's approval</b>
       <p class="muted">Started ${esc(T.started)} by ${esc(T.by)} · sent ${esc(T.finished)} by ${esc(T.finishedBy)}<br>${esc(T.summary)} · ${esc(T.request)}</p>
       <div class="row">${exportBtn}</div></div>${msg('tk')}${myPending(['STOCK TAKE'], K.shop)}`;
-  const n = tkCounts(), f = K.filter, q = (K.q||'').toUpperCase().replace(/\s+/g, '');
+  const n = tkCounts(), q = (K.q||'').toUpperCase().replace(/\s+/g, '');
   let list = tkSkus().filter(tkNeeded);
-  list = list.filter(k => f==='all' ? true : f==='diff' ? (tkLine(k) && tkLine(k).counted !== tkLine(k).sys) : !tkLine(k));
   if (q) list = list.filter(k => k.replace(/\s+/g, '').includes(q) || ((S.bySku[k]||{}).upc||'').includes(q));
+  const todo = list.filter(k => !tkLine(k));
+  const isDiff = k => tkLine(k).counted !== tkLine(k).sys;
+  const done = list.filter(k => tkLine(k)).sort((a, b) => isDiff(b) - isDiff(a) || a.localeCompare(b));
+  const saveNote = K.save==='saving' ? '<span class="savenote">Saving…</span>' : K.save==='saved' ? '<span class="savenote ok">All saved ✓</span>' : K.save==='error' ? '<span class="savenote bad">Not saved</span>' : '';
   const now = K.st.now || Date.now(), who = {};
   Object.values(K.st.lines).forEach(l => { if (l.atMs && now - l.atMs < 5*60000) who[l.by] = 1; });
   const pct = n.all ? Math.round(n.done * 100 / n.all) : 100;
   return head + `<div class="card">
-      <div class="row" style="justify-content:space-between"><b>Counting · ${n.done} of ${n.all} checked</b><button class="btn alt small" data-act="tkRefresh">↻</button></div>
+      <div class="row" style="justify-content:space-between"><b>Counting · ${n.done} of ${n.all} checked</b><span class="row">${saveNote}<button class="btn alt small" data-act="tkRefresh">↻</button></span></div>
       <div class="bar"><i style="width:${pct}%"></i></div>
       <div class="muted">Started ${esc(T.started)} by ${esc(T.by)}${Object.keys(who).length ? ` · counting now: ${Object.keys(who).map(esc).join(', ')}` : ''}${n.diff ? ` · <b>${n.diff} different</b>` : ''}</div>
       ${T.summary ? `<div class="msg warn">${esc(T.summary)}</div>` : ''}
-      <p class="muted" style="margin-bottom:0">Tap <b>✓</b> when the shelf matches the system. If not, type how many are there (0 if missing). Saved straight away for everyone.</p></div>
+      <p class="muted" style="margin-bottom:0">Shelf matches? Tap <b>✓</b>. Different? Use <b>− / +</b> to the number on the shelf (0 if missing), then tap <b>Save</b>. Checked frames move down and can still be changed. Saved straight away for everyone.</p></div>
     ${msg('tk')}
-    <div class="seg">${[['todo','To check (' + n.todo + ')'],['diff','Different (' + n.diff + ')'],['all','All']].map(([k,l]) => `<button data-act="tkFilter" data-f="${k}" class="${f===k?'on':''}">${l}</button>`).join('')}</div>
     <input id="tkQ" type="search" placeholder="Filter: model or UPC" value="${esc(K.q||'')}" autocomplete="off" style="margin-top:6px">
-    <div class="card">${list.map(tkRow).join('') || `<p class="muted" style="margin:0">${f==='todo' ? 'Everything is checked. 👍' : 'Nothing here.'}</p>`}</div>
+    <h2>To check (${todo.length})</h2>
+    <div class="card">${todo.map(tkRow).join('') || `<p class="muted" style="margin:0">${q ? 'Nothing to check matches the filter.' : 'Everything is checked. 👍'}</p>`}</div>
+    <h2>Checked (${done.length})${n.diff ? ` · <span class="coming">${n.diff} different</span>` : ''}</h2>
+    <div class="card">${done.map(tkRow).join('') || '<p class="muted" style="margin:0">Nothing checked yet.</p>'}</div>
     <div class="card"><b>Found a frame that isn't on the list?</b>
       <input id="tkFind" type="search" placeholder="Type model or scan UPC" value="${esc(K.find||'')}" autocomplete="off" style="margin-top:6px"><div id="tkFindList">${tkFindList()}</div></div>
     <p class="row"><button class="btn grow" data-act="tkSubmit" ${S.busy || n.todo ? 'disabled' : ''}>${isAdmin() ? 'Finish and update stock' : 'Send to owner'}</button>${exportBtn}</p>
@@ -984,10 +1009,13 @@ async function handleClick(e, t){
   }
   if (['rqApprove','rqReject','rqCancel'].includes(a)){
     const id = t.dataset.id;
-    if (!await ask({rqApprove:`Approve ${id}? Stock changes now.`, rqReject:`Reject ${id}?`, rqCancel:`Cancel your request ${id}?`}[a])) return;
+    const why = a==='rqReject' ? 'Reason for rejecting' : a==='rqCancel' ? 'Reason for cancelling' : null;
+    const answer = await ask({rqApprove:`Approve ${id}? Stock changes now.`, rqReject:`Reject ${id}?`, rqCancel:`Cancel your request ${id}?`}[a],
+      null, {rqReject:'Reject', rqCancel:'Cancel request'}[a], why);
+    if (!answer) return;
     S.busy = true; render();
     try {
-      if (a==='rqCancel') await call('api_cancelRequest', S.auth, id); else await call('api_decideRequest', S.auth, id, a==='rqApprove');
+      if (a==='rqCancel') await call('api_cancelRequest', S.auth, id, answer); else await call('api_decideRequest', S.auth, id, a==='rqApprove', why ? answer : '');
       await loadData(); refreshNotif();
       S.msg.rq = S.msg.out = S.msg.recv = S.msg.adj = {t:'ok', s:{rqApprove:`Approved ${id}. Stock updated.`, rqReject:`Rejected ${id}.`, rqCancel:`Cancelled ${id}.`}[a]};
     } catch(err){ S.msg.rq = S.msg.out = S.msg.recv = S.msg.adj = {t:'err', s:err.message}; }
@@ -998,8 +1026,14 @@ async function handleClick(e, t){
   if (a==='rep'){ S.rep = t.dataset.r; S.msg = {}; render(); return; }
   if (a==='tkStart'){ if (!await ask('Start a stock take for ' + shopName(tk().shop) + '? Everyone at this shop can count with you on their own phones.')) return;
     S.busy = true; render(); try { tk().st = await call('api_takeStart', S.auth, tk().shop); tk().filter = 'todo'; } catch(err){ S.msg.tk = {t:'err', s:err.message}; } S.busy = false; render(); return; }
-  if (a==='tkOk'){ const l = tkLine(t.dataset.sku); await tkSet(t.dataset.sku, l && l.counted===tkSys(t.dataset.sku) ? null : tkSys(t.dataset.sku)); return; }
-  if (a==='tkUndo'){ await tkSet(t.dataset.sku, null); return; }
+  if (a==='tkInc' || a==='tkDec'){ const K = tk(), sk = t.dataset.sku; K.draft[sk] = Math.max(0, Math.min(999, tkShown(sk) + (a==='tkInc' ? 1 : -1))); render(); return; }
+  if (a==='tkOk'){   // animated tick, then the row moves down to "Checked"; saved in the background
+    const K = tk(), sk = t.dataset.sku, v = tkShown(sk), row = t.closest('.tkrow');
+    if (row){ row.classList.add('flash'); t.classList.add('pop'); t.textContent = '✓'; }
+    await new Promise(z => setTimeout(z, 380));
+    delete K.draft[sk]; tkSet(sk, v); return;
+  }
+  if (a==='tkUndo'){ delete tk().draft[t.dataset.sku]; tkSet(t.dataset.sku, null); return; }
   if (a==='tkFilter'){ tk().filter = t.dataset.f; render(); return; }
   if (a==='tkAddSku'){ const K = tk(); if (!K.extra.includes(t.dataset.sku)) K.extra.unshift(t.dataset.sku); K.find = ''; K.filter = 'todo'; render(); return; }
   if (a==='tkExport'){ await tkExport().catch(err => { S.msg.tk = {t:'err', s:'Export failed: ' + err.message}; render(); }); return; }
@@ -1009,10 +1043,11 @@ async function handleClick(e, t){
     const question = a==='tkCancel' ? 'Cancel this stock take? Everything counted so far is thrown away.'
       : isAdmin() ? `Finish the stock take? ${n.diff ? n.diff + ' difference' + (n.diff===1?'':'s') + ' will be applied to the stock now.' : 'Everything matches.'}`
       : `Send the stock take? ${n.diff ? n.diff + ' difference' + (n.diff===1?'':'s') + ' go to the owner for approval.' : 'Everything matches.'}`;
-    if (!await ask(question)) return;
+    const answer = await ask(question, null, a==='tkCancel' ? 'Cancel stock take' : null, a==='tkCancel' ? 'Reason for cancelling' : null);
+    if (!answer) return;
     S.busy = true; render();
     try { await tkFlush();
-      if (a==='tkCancel'){ K.st = await call('api_takeCancel', S.auth, K.st.take.id); S.msg.tk = {t:'ok', s:'Stock take cancelled.'}; }
+      if (a==='tkCancel'){ K.st = await call('api_takeCancel', S.auth, K.st.take.id, answer); K.draft = {}; S.msg.tk = {t:'ok', s:'Stock take cancelled.'}; }
       else { const r = await call('api_takeSubmit', S.auth, K.st.take.id); S.msg.tk = {t:'ok', s:(r.status==='DONE' ? 'Stock take finished: ' : 'Sent for approval: ') + r.summary}; K.extra = []; await loadData(); await tkLoad(true); }
     } catch(err){ S.msg.tk = {t:'err', s:err.message}; }
     S.busy = false; render(); return;
@@ -1086,11 +1121,11 @@ async function handleClick(e, t){
     const id = t.dataset.id;
     const question = {approve:'Approve transfer ' + id + '? The frames come off the sending shop now.', reject:'Reject transfer ' + id + '?',
       received:'Confirm the frames in ' + id + ' have arrived? They will be added to the receiving shop.', cancelX:'Cancel transfer request ' + id + '?'}[a];
-    const answer = await ask(question, null, a==='cancelX' ? 'Cancel transfer' : null, a==='cancelX' ? 'Reason for cancelling' : null);
+    const answer = await ask(question, null, {cancelX:'Cancel transfer', reject:'Reject'}[a], {cancelX:'Reason for cancelling', reject:'Reason for rejecting'}[a]);
     if (!answer) return;
     S.busy = true; render();
     try {
-      if (a==='approve' || a==='reject') await call('api_decideTransfer', S.auth, id, a==='approve');
+      if (a==='approve' || a==='reject') await call('api_decideTransfer', S.auth, id, a==='approve', a==='reject' ? answer : '');
       if (a==='received') await call('api_receiveTransfer', S.auth, id);
       if (a==='cancelX') await call('api_cancelTransfer', S.auth, id, answer);
       await loadData();
@@ -1226,10 +1261,7 @@ function questionFor(a, t){
     ocr: ['Read the delivery order photo?'],
     notifGo: ['Open the approvals list?'],
   }[a];
-  if (a==='tkOk'){
-    const l = tkLine(sku), sys = tkSys(sku);
-    return l && l.counted===sys ? ['Undo ✓ for this frame?\n' + sku, null, 'Undo'] : ['Shelf has ' + sys + ', same as the system?\n' + sku, null, '✓ Correct'];
-  }
+  if (['tkOk','tkUndo','tkInc','tkDec'].includes(a)) return null;     // counting: fast, no questions
   if (a==='rqApprove' || a==='rqReject'){    // the code below asks; add the details to its question
     const g = requestGroups().find(x => x.id===t.dataset.id);
     if (g) PEND_DETAILS = skuList(g.lines.map(l => ({sku:l.sku, txt: g.type==='STOCK TAKE' ? (l.qty>0?'+':'−') + Math.abs(l.qty) : g.type==='ADJUST' ? '→ ' + l.qty : (g.type==='SOLD'||g.type==='STOCK OUT' ? '−' : '+') + l.qty})));
@@ -1245,7 +1277,7 @@ function questionFor(a, t){
 let PEND_DETAILS = '';
 const _ask = ask;
 ask = (text, details, yes, field) => { const d = details || PEND_DETAILS; PEND_DETAILS = ''; return _ask(text, d, yes, field); };
-const NO_WAIT = new Set(['brand','branch','shopPanel','pg','close','io','rep','tkFilter','exAll','exNone','actShow','showOcr','inc','dec','addnew']);
+const NO_WAIT = new Set(['tkOk','tkUndo','tkInc','tkDec','brand','branch','shopPanel','pg','close','io','rep','tkFilter','exAll','exNone','actShow','showOcr','inc','dec','addnew']);
 document.addEventListener('click', async e => {
   if (e.target.closest('#ask')) return;
   const t = e.target.closest('[data-act],[data-open],[data-tab],[data-pick]');
@@ -1296,7 +1328,7 @@ document.addEventListener('change', async e => {
   if (t.id==='afFrom') S.af.from = t.value;
   if (t.id==='afTo') S.af.to = t.value;
   if (t.id==='actShop'){ S.shop = t.value; store.set('sf_shop', S.shop); render(); }
-  if (t.id==='tkShop'){ tk().shop = t.value; tk().st = null; tk().extra = []; render(); }
+  if (t.id==='tkShop'){ tk().shop = t.value; tk().st = null; tk().extra = []; tk().draft = {}; render(); }
   if (t.dataset.tk){ const v = t.value.trim(); if (v==='') return; const n = parseInt(v, 10);
     if (!(n >= 0 && n <= 999)){ S.msg.tk = {t:'err', s:'Type how many are on the shelf (0 if missing).'}; render(); return; }
     const sys = tkSys(t.dataset.tk);

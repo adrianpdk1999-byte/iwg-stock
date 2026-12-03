@@ -642,15 +642,17 @@ function editTransfer_(id, status, fn) {
 }
 
 /** Step 2 (owner): approve -> frames leave the sending shop and are in transit; or reject. */
-function api_decideTransfer(auth, id, approve) {
+function api_decideTransfer(auth, id, approve, reason) {
   var u = checkAdmin_(auth);
+  if (!approve) reason = reasonNeeded_(reason, 'rejecting');
   var tr = transfers_().filter(function (x) { return x.id === id && x.status === 'PENDING'; })[0];
   if (tr) queuePush_(users_().filter(function (x) { return x.name === tr.by; }), 'Transfer ' + (approve ? 'approved' : 'rejected'),
-    id + ' ' + tr.from + ' → ' + tr.to + ' ' + (approve ? 'approved' : 'rejected') + ' by ' + u.name);
+    id + ' ' + tr.from + ' → ' + tr.to + ' ' + (approve ? 'approved' : 'rejected') + ' by ' + u.name + (approve ? '' : '\nReason: ' + reason));
   return withLock_(function () {
     var t = new Date();
     if (!approve) {
-      editTransfer_(id, 'PENDING', function (r) { r[T.STATUS] = 'REJECTED'; r[T.APPBY] = u.name; r[T.APPAT] = t; });
+      editTransfer_(id, 'PENDING', function (r) { r[T.STATUS] = 'REJECTED'; r[T.APPBY] = u.name; r[T.APPAT] = t;
+        r[T.NOTE] = (r[T.NOTE] ? r[T.NOTE] + ' · ' : '') + 'Rejected: ' + reason; });
       return { id: id, status: 'REJECTED' };
     }
     var st = loadStock_(), out = [];
@@ -900,19 +902,27 @@ function canDecide_(u, type, shop) {
   if (u.admin) return true;
   return u.manager && type === 'SOLD' && allowedShops_(u).indexOf(shop) >= 0;
 }
-function api_decideRequest(auth, id, approve) {
+/** A reject/cancel reason is required: trimmed, max 300 characters. */
+function reasonNeeded_(reason, what) {
+  reason = String(reason == null ? '' : reason).trim().slice(0, 300);
+  if (!reason) throw new Error('Give a reason for ' + what + '.');
+  return reason;
+}
+function api_decideRequest(auth, id, approve, reason) {
   var u = checkUser_(auth);
+  if (!approve) reason = reasonNeeded_(reason, 'rejecting');
   var mine = requests_().filter(function (r) { return r.id === id && r.status === 'PENDING'; });
   mine.forEach(function (r) {
     if (!canDecide_(u, r.type, r.shop)) throw new Error(u.manager ? 'Only an Admin can approve this request.' : 'Only the owner (Admin) can do this.');
   });
   if (mine.length) queuePush_(users_().filter(function (x) { return x.id === mine[0].uid; }), 'Request ' + (approve ? 'approved' : 'rejected'),
-    id + ' (' + mine[0].type.toLowerCase() + ', ' + mine[0].shop + ') ' + (approve ? 'approved' : 'rejected') + ' by ' + u.name);
+    id + ' (' + mine[0].type.toLowerCase() + ', ' + mine[0].shop + ') ' + (approve ? 'approved' : 'rejected') + ' by ' + u.name + (approve ? '' : '\nReason: ' + reason));
   return withLock_(function () {
     var t = new Date();
     if (!approve) {
-      editRequest_(id, function (r) { r[R.STATUS] = 'REJECTED'; r[R.DECBY] = u.name; r[R.DECAT] = t; });
-      takeAfterRequest_(id, 'OPEN', 'Rejected by ' + u.name + ' · recount the differences and send again');
+      editRequest_(id, function (r) { r[R.STATUS] = 'REJECTED'; r[R.DECBY] = u.name; r[R.DECAT] = t;
+        r[R.REASON] = (r[R.REASON] ? r[R.REASON] + ' · ' : '') + 'Rejected: ' + reason; });
+      takeAfterRequest_(id, 'OPEN', 'Rejected by ' + u.name + ': ' + reason + ' · recount the differences and send again');
       return { id: id, status: 'REJECTED' };
     }
     var st = loadStock_(), out = [];
@@ -942,15 +952,17 @@ function api_decideRequest(auth, id, approve) {
 }
 
 /** The requester (or the owner) withdraws a pending request. */
-function api_cancelRequest(auth, id) {
+function api_cancelRequest(auth, id, reason) {
   var u = checkUser_(auth);
+  reason = reasonNeeded_(reason, 'cancelling');
   return withLock_(function () {
     editRequest_(id, function (r) {
       var d = {}; try { d = JSON.parse(r[R.DET] || '{}'); } catch (e) {}
       if (!u.admin && d.uid !== u.id) throw new Error('Only the person who asked can cancel this request.');
       r[R.STATUS] = 'CANCELLED'; r[R.DECBY] = u.name; r[R.DECAT] = new Date();
+      r[R.REASON] = (r[R.REASON] ? r[R.REASON] + ' · ' : '') + 'Cancelled: ' + reason;
     });
-    takeAfterRequest_(id, 'OPEN', 'Request cancelled by ' + u.name);
+    takeAfterRequest_(id, 'OPEN', 'Request cancelled by ' + u.name + ': ' + reason);
     return { id: id, status: 'CANCELLED' };
   });
 }
@@ -1094,13 +1106,14 @@ function takeAfterRequest_(reqId, status, note, who) {
     saveTake_(T, i);
   });
 }
-function api_takeCancel(auth, id) {
+function api_takeCancel(auth, id, reason) {
   var u = checkUser_(auth);
+  reason = reasonNeeded_(reason, 'cancelling the stock take');
   return withLock_(function () {
     var T = takes_(), ti = takeRow_(T, id), shop = takeShop_(u, String(T.rows[ti][TK.SHOP]));
     needManager_(u, 'cancel a stock take');
     if (T.rows[ti][TK.STATUS] !== 'OPEN') throw new Error('Only a stock take that has not been sent in can be cancelled.');
-    T.rows[ti][TK.STATUS] = 'CANCELLED'; T.rows[ti][TK.FIN] = new Date(); T.rows[ti][TK.FINBY] = u.name; T.rows[ti][TK.SUM] = 'Cancelled by ' + u.name;
+    T.rows[ti][TK.STATUS] = 'CANCELLED'; T.rows[ti][TK.FIN] = new Date(); T.rows[ti][TK.FINBY] = u.name; T.rows[ti][TK.SUM] = 'Cancelled by ' + u.name + ': ' + reason;
     saveTake_(T, ti);
     return takeState_(shop);
   });
