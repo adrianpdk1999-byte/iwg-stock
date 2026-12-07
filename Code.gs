@@ -486,8 +486,11 @@ function scriptApi_(method, path, body) {
   var j = {}; try { j = JSON.parse(r.getContentText() || '{}'); } catch (e) {}
   if (r.getResponseCode() >= 300) {
     var m = (j.error && j.error.message) || ('HTTP ' + r.getResponseCode());
-    if (/has not been used|is disabled|User has not enabled/i.test(m)) m = 'Switch on the Apps Script API first: script.google.com/home/usersettings';
-    if (/insufficient|scope/i.test(m)) m = 'Permissions missing: paste the new appsscript.json, then run setupAutoUpdate once in the editor.';
+    var g = m;   // keep Google's own words: they say which setting is missing
+    if (/User has not enabled/i.test(g)) m = 'Switch on the Apps Script API: script.google.com/home/usersettings (wait 5 minutes after switching).';
+    else if (/has not been used|is disabled/i.test(g)) m = 'The Apps Script API is off for this script\'s Google Cloud project.';
+    else if (/insufficient|scope/i.test(g)) m = 'Permissions missing: paste the new appsscript.json, then run setupAutoUpdate once in the editor.';
+    if (m !== g) m += ' [Google: ' + g + ']';
     throw new Error('Update failed: ' + m);
   }
   return j;
