@@ -1046,6 +1046,7 @@ function api_takeSave(auth, id, changes) {
       var sku = String(ch.sku || ''), k = st.bySku[sku];
       if (k == null) throw new Error('Not in the stock list: ' + sku);
       var undo = ch.counted === null || ch.counted === '' || ch.counted === undefined;
+      if (!undo && (Number(st.rows[k][c]) || 0) < 0) throw new Error(sku + ' is negative in the system. Negative stock is left as it is during a stock take.');
       var n = undo ? '' : Math.round(Number(ch.counted));
       if (!undo && (!isFinite(n) || n < 0 || n > 999)) throw new Error('Count for ' + sku + ' must be a number from 0 to 999.');
       var row = [id, sku, Number(st.rows[k][c]) || 0, n, undo ? '' : u.name, undo ? '' : t];
@@ -1061,13 +1062,17 @@ function api_takeSubmit(auth, id) {
   res = withLock_(function () {
     var T = takes_(), ti = takeRow_(T, id), shop = takeShop_(u, String(T.rows[ti][TK.SHOP]));
     if (T.rows[ti][TK.STATUS] !== 'OPEN') throw new Error('This stock take has already been sent in.');
-    var S = takeState_(shop), todo = Object.keys(S.sys).filter(function (k) { return !S.lines[k] && S.sys[k] !== 0; });
+    // Negative stock is left exactly as it is (the owner investigates how it was keyed in): not counted, never adjusted.
+    var S = takeState_(shop), neg = Object.keys(S.sys).filter(function (k) { return S.sys[k] < 0; });
+    var counted = Object.keys(S.lines).filter(function (k) { return !(S.sys[k] < 0) && S.lines[k].sys >= 0; });
+    var todo = Object.keys(S.sys).filter(function (k) { return !S.lines[k] && S.sys[k] > 0; });
     if (todo.length) throw new Error(todo.length + ' frame' + (todo.length === 1 ? ' is' : 's are') + ' not checked yet. Tick or count every frame first (0 if missing).');
-    var diffs = Object.keys(S.lines).map(function (k) { var l = S.lines[k]; return { sku: k, qty: l.counted - l.sys, counted: l.counted, sys: l.sys }; })
+    var diffs = counted.map(function (k) { var l = S.lines[k]; return { sku: k, qty: l.counted - l.sys, counted: l.counted, sys: l.sys }; })
       .filter(function (d) { return d.qty; });
-    var n = Object.keys(S.lines).length, plus = 0, minus = 0;
+    var n = counted.length, plus = 0, minus = 0;
     diffs.forEach(function (d) { if (d.qty > 0) plus += d.qty; else minus -= d.qty; });
-    var summary = n + ' frame' + (n === 1 ? '' : 's') + ' checked · ' + (diffs.length ? diffs.length + ' different (+' + plus + ' / −' + minus + ')' : 'all correct');
+    var summary = n + ' frame' + (n === 1 ? '' : 's') + ' checked · ' + (diffs.length ? diffs.length + ' different (+' + plus + ' / −' + minus + ')' : 'all correct') +
+      (neg.length ? ' · ' + neg.length + ' negative left as is' : '');
     T.rows[ti][TK.SUM] = summary; T.rows[ti][TK.FINBY] = u.name; T.rows[ti][TK.FIN] = new Date();
     var names = {}; shops_().forEach(function (s) { names[s.code] = s.name; });
     if (!diffs.length || u.admin) {

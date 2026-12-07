@@ -181,7 +181,7 @@ b.neg{color:var(--bad)}
 
 <script>
 /* Watchdog: a separate script, so it still runs if the main script fails. Shows the error on screen. */
-window.SF_VERSION = '2026-12-03a';
+window.SF_VERSION = '2026-12-07a';
 window.SF_ERRORS = [];
 window.addEventListener('error', function (e) {
   window.SF_ERRORS.push((e.message || 'Error') + (e.lineno ? ' (line ' + e.lineno + ')' : ''));
@@ -282,7 +282,7 @@ async function call(fn, ...args){
   return j.result;
 }
 const S = {
-  data:null, bySku:{}, byUpc:{}, tab:'find', q:'', onlyStock:false, brand:'', branch:'', page:1,
+  data:null, bySku:{}, byUpc:{}, tab:'find', q:'', onlyStock:false, onlyNeg:false, brand:'', branch:'', page:1,
   auth: store.get('sf_auth2', null), shop: store.get('sf_shop', ''),
   lines: { sold: store.get('sf_sold', []), recv: store.get('sf_recv', []), xfer: store.get('sf_xfer', []), adj: store.get('sf_adj', []), out: store.get('sf_out', []) },
   io: 'in', outReason: 'Return to supplier', notif: null, rq: 'pending',
@@ -367,7 +367,8 @@ function search(q, limit){
     .map(t => t.replace(/^[0O](?=R[A-Z]?\d|R[A-Z]R?\d)/,'').replace(/^0(?=O[A-Z]\d)/,'').replace(/^(\d{2})[-xX□]\d{2}$/,'$1'));
   let res = S.data.items;
   if (toks.length) res = res.filter(it => toks.every(t => it._h.includes(t) || it._c.includes(t)));
-  if (S.onlyStock) res = res.filter(it => it.total > 0);
+  if (S.onlyNeg && limit==null) res = res.filter(it => S.branch ? (it.qty[S.branch]||0) < 0 : Object.values(it.qty).some(v => v < 0));
+  else if (S.onlyStock) res = res.filter(it => it.total > 0);
   if (S.brand && limit==null) res = res.filter(it => it.brand === S.brand);
   if (S.branch && limit==null) res = res.filter(it => (it.qty[S.branch]||0) !== 0 || (it.transit && it.transit[S.branch]));
   const me = S.shop;
@@ -432,7 +433,8 @@ function loginView(){
 function findView(){
   return `<input id="q" type="search" placeholder="e.g. 2140 901, or scan UPC" value="${esc(S.q)}" autocomplete="off">
     <div class="row" style="margin-top:8px;justify-content:space-between">
-      <label class="row" style="margin:0;color:var(--ink);font-size:14px"><input type="checkbox" id="only" ${S.onlyStock?'checked':''} style="width:auto"> Hide sold-out frames</label>
+      <div><label class="row" style="margin:0;color:var(--ink);font-size:14px"><input type="checkbox" id="only" ${S.onlyStock?'checked':''} ${S.onlyNeg?'disabled':''} style="width:auto"> Hide sold-out frames</label>
+      <label class="row" style="margin:4px 0 0;color:var(--bad);font-size:14px;font-weight:600"><input type="checkbox" id="onlyNeg" ${S.onlyNeg?'checked':''} style="width:auto"> Negative stock only</label></div>
       <button class="btn alt small" data-act="refresh">↻ Refresh</button></div>
     <div class="brands">${['', ...brands()].map(b => `<button data-act="brand" data-b="${esc(b)}" class="${S.brand===b?'on':''}">${esc(b||'All brands')}</button>`).join('')}
       <button data-act="shopPanel" class="shopbtn ${S.branch?'on':''}">${S.branch ? '🏬 ' + esc(shortName(S.branch)) + ' ✕' : '🏬 Shop ▾'}</button></div>
@@ -746,9 +748,11 @@ function tkSkus(){
   const set = new Set(Object.keys(K.st.sys).filter(k => K.st.sys[k] !== 0).concat(Object.keys(K.st.lines), K.extra, Object.keys(K.pending)));
   return [...set].sort();
 }
-const tkNeeded = k => !!tkLine(k) || tkSys(k) !== 0 || tk().extra.includes(k);
+/** Negative stock is not counted and never adjusted by a stock take: it stays as it is for the owner to investigate. */
+const tkNeg = k => tkSys(k) < 0;
+const tkNeeded = k => !tkNeg(k) && (!!tkLine(k) || tkSys(k) !== 0 || tk().extra.includes(k));
 function tkCounts(){
-  const all = tkSkus(); let done = 0, diff = 0;
+  const all = tkSkus().filter(k => !tkNeg(k)); let done = 0, diff = 0;
   all.forEach(k => { const l = tkLine(k); if (l){ done++; if (l.counted !== l.sys) diff++; } });
   const need = all.filter(tkNeeded).length;
   return {all: need, done, diff, todo: need - done};
@@ -831,6 +835,7 @@ function takeView(){
   let list = tkSkus().filter(tkNeeded);
   if (q) list = list.filter(k => k.replace(/\s+/g, '').includes(q) || ((S.bySku[k]||{}).upc||'').includes(q));
   const todo = list.filter(k => !tkLine(k));
+  const negs = tkSkus().filter(tkNeg).filter(k => !q || k.replace(/\s+/g, '').includes(q));
   const isDiff = k => tkLine(k).counted !== tkLine(k).sys;
   const done = list.filter(k => tkLine(k)).sort((a, b) => isDiff(b) - isDiff(a) || a.localeCompare(b));
   const saveNote = K.save==='saving' ? '<span class="savenote">Saving…</span>' : K.save==='saved' ? '<span class="savenote ok">All saved ✓</span>' : K.save==='error' ? '<span class="savenote bad">Not saved</span>' : '';
@@ -849,6 +854,9 @@ function takeView(){
     <div class="card">${todo.map(tkRow).join('') || `<p class="muted" style="margin:0">${q ? 'Nothing to check matches the filter.' : 'Everything is checked. 👍'}</p>`}</div>
     <h2>Checked (${done.length})${n.diff ? ` · <span class="coming">${n.diff} different</span>` : ''}</h2>
     <div class="card">${done.map(tkRow).join('') || '<p class="muted" style="margin:0">Nothing checked yet.</p>'}</div>
+    ${negs.length ? `<h2>Negative stock · left as is (${negs.length})</h2>
+    <div class="card"><p class="muted" style="margin-top:0">These are below 0 in the system. They are not counted and the stock take does not change them; the owner checks how they were keyed in.</p>
+      ${negs.map(k => `<div class="line"><div><div class="sku">${dotSku(k)}</div><div class="muted">${esc((S.bySku[k]||{}).desc || '')}</div></div><b class="neg">${tkSys(k)}</b></div>`).join('')}</div>` : ''}
     <div class="card"><b>Found a frame that isn't on the list?</b>
       <input id="tkFind" type="search" placeholder="Type model or scan UPC" value="${esc(K.find||'')}" autocomplete="off" style="margin-top:6px"><div id="tkFindList">${tkFindList()}</div></div>
     <p class="row"><button class="btn grow" data-act="tkSubmit" ${S.busy || n.todo ? 'disabled' : ''}>${isAdmin() ? 'Finish and update stock' : 'Send to owner'}</button>${exportBtn}</p>
@@ -863,11 +871,12 @@ function tkPast(){
 async function tkExport(){
   await ensureXLSX();
   const K = tk(), T = K.st && K.st.take;
-  const skus = T ? tkSkus().filter(tkNeeded)
+  const skus = T ? tkSkus().filter(k => tkNeeded(k) || tkNeg(k))
     : S.data.items.filter(it => (it.qty[K.shop]||0) !== 0).map(it => it.sku).sort();
   const head = ['Model','Colour','Size','Quantity','✓ Correct','Counted','Difference','Checked by'];
   const rows = skus.map(k => { const it = S.bySku[k] || {}, l = T ? tkLine(k) : null, sys = T ? tkSys(k) : (it.qty[K.shop]||0);
     const p = k.split(' ');
+    if (sys < 0) return [it.model || p[0], it.colour || p[1] || '', it.size || p[2] || '', sys, '', '', '', 'Negative: left as is'];
     return [it.model || p[0], it.colour || p[1] || '', it.size || p[2] || '', sys, l && l.counted===sys ? '✓' : '', l && l.counted!==sys ? l.counted : '',
       l && l.counted!==sys ? l.counted - sys : '', l ? l.by : '']; });
   const title = `Stock take · ${shopName(K.shop)} · ${T ? (T.status==='OPEN' ? 'in progress, started ' + T.started : 'sent ' + T.finished) : 'count sheet'} · exported ${new Date().toLocaleString()} by ${S.auth.name}`;
@@ -1313,6 +1322,7 @@ document.addEventListener('input', e => {
 document.addEventListener('change', async e => {
   const t = e.target;
   if (t.id==='only'){ S.onlyStock = t.checked; S.page = 1; renderResults(); }
+  if (t.id==='onlyNeg'){ S.onlyNeg = t.checked; S.page = 1; render(); }
   if (t.id==='toShop') S.toShop = t.value;
   if (t.dataset.f==='count') render();
   if (t.id && t.id.indexOf('exS_')===0){ const code = t.id.slice(4), cur = exShops().map(x => x.code);
