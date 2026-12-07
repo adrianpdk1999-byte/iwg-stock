@@ -66,7 +66,7 @@ var API = {
   api_cancelRequest: api_cancelRequest, api_notifications: api_notifications, api_markSeen: api_markSeen,
   api_tgStatus: api_tgStatus, api_tgLink: api_tgLink, api_tgCheck: api_tgCheck, api_tgUnlink: api_tgUnlink,
   api_takeState: api_takeState, api_takeStart: api_takeStart, api_takeSave: api_takeSave, api_takeSubmit: api_takeSubmit,
-  api_takeCancel: api_takeCancel
+  api_takeCancel: api_takeCancel, api_serverInfo: api_serverInfo, api_updateServer: api_updateServer
 };
 
 function doPost(e) {
@@ -469,6 +469,65 @@ function api_tgUnlink(auth) {
   var u = checkUser_(auth);
   PropertiesService.getScriptProperties().deleteProperty('tg_' + u.id.toLowerCase());
   return { linked: false };
+}
+
+/* ---------------- self-update from GitHub (Admin: More → Update server) ----------------
+ * Needs, once: the Apps Script API switched on (script.google.com/home/usersettings) and the oauthScopes
+ * in appsscript.json (see SETUP.md). Only ever takes Code.gs from this fixed address; the other project
+ * files (Index.html, appsscript.json) are kept as they are. If anything fails, the running version stays.
+ */
+var SERVER_VERSION = '2026-12-07b';
+var UPDATE_SOURCE = 'https://raw.githubusercontent.com/adrianpdk1999-byte/iwg-stock/main/Code.gs';
+function verOf_(code) { var m = String(code).match(/var SERVER_VERSION = '([^']+)'/); return m ? m[1] : ''; }
+function scriptApi_(method, path, body) {
+  var r = UrlFetchApp.fetch('https://script.googleapis.com/v1/projects/' + ScriptApp.getScriptId() + path, {
+    method: method, contentType: 'application/json', muteHttpExceptions: true,
+    headers: { Authorization: 'Bearer ' + ScriptApp.getOAuthToken() }, payload: body ? JSON.stringify(body) : undefined });
+  var j = {}; try { j = JSON.parse(r.getContentText() || '{}'); } catch (e) {}
+  if (r.getResponseCode() >= 300) {
+    var m = (j.error && j.error.message) || ('HTTP ' + r.getResponseCode());
+    if (/has not been used|is disabled|User has not enabled/i.test(m)) m = 'Switch on the Apps Script API first: script.google.com/home/usersettings';
+    if (/insufficient|scope/i.test(m)) m = 'Permissions missing: paste the new appsscript.json, then run setupAutoUpdate once in the editor.';
+    throw new Error('Update failed: ' + m);
+  }
+  return j;
+}
+function latestCode_() {
+  var r = UrlFetchApp.fetch(UPDATE_SOURCE + '?t=' + Date.now(), { muteHttpExceptions: true });
+  if (r.getResponseCode() !== 200) throw new Error('Could not read the new version from GitHub (' + r.getResponseCode() + ').');
+  var code = r.getContentText();
+  if (code.indexOf('function doPost(') < 0 || code.indexOf('var API = {') < 0 || !verOf_(code)) throw new Error('The file on GitHub does not look like Stock Finder. Nothing changed.');
+  return code;
+}
+function api_serverInfo(auth) {
+  checkAdmin_(auth);
+  var latest = '';
+  try { latest = verOf_(latestCode_()); } catch (e) { return { version: SERVER_VERSION, error: e.message }; }
+  return { version: SERVER_VERSION, latest: latest, update: latest !== SERVER_VERSION };
+}
+function api_updateServer(auth) {
+  var u = checkAdmin_(auth);
+  return withLock_(function () {
+    var code = latestCode_(), ver = verOf_(code);
+    var content = scriptApi_('get', '/content');
+    var files = (content.files || []).map(function (f) { return { name: f.name, type: f.type, source: f.name === 'Code' && f.type === 'SERVER_JS' ? code : f.source }; });
+    if (!files.some(function (f) { return f.name === 'Code' && f.type === 'SERVER_JS'; })) throw new Error('Update failed: no Code.gs file in the project.');
+    scriptApi_('put', '/content', { files: files });                    // Google refuses code with errors here
+    var v = scriptApi_('post', '/versions', { description: 'Stock Finder ' + ver + ' · updated by ' + u.name });
+    var url = ScriptApp.getService().getUrl(), deps = scriptApi_('get', '/deployments').deployments || [];
+    var dep = deps.filter(function (d) { return d.deploymentId && url.indexOf(d.deploymentId) >= 0; })[0];
+    if (!dep) throw new Error('Update failed: could not find the live web app deployment. Deploy it by hand once (Manage deployments → New version).');
+    scriptApi_('put', '/deployments/' + dep.deploymentId, { deploymentConfig: { scriptId: ScriptApp.getScriptId(), versionNumber: v.versionNumber,
+      manifestFileName: 'appsscript', description: 'Stock Finder ' + ver } });
+    var lg = sheet_(SHEET_LOG);   // a record only (not a stock movement, so no notification)
+    lg.appendRow([new Date(), '', 'SERVER UPDATE', '', 0, '', 'v' + v.versionNumber, u.name, SERVER_VERSION + ' → ' + ver]);
+    return { from: SERVER_VERSION, to: ver, versionNumber: v.versionNumber };
+  });
+}
+/** Run once from the editor (select setupAutoUpdate ▸ Run) after pasting appsscript.json, to allow the new permissions. */
+function setupAutoUpdate() {
+  var d = scriptApi_('get', '/deployments');
+  Logger.log('OK: Apps Script API works. Deployments found: ' + (d.deployments || []).length + '. Latest on GitHub: ' + verOf_(latestCode_()));
 }
 
 /* ---------------- read ---------------- */

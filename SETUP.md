@@ -80,6 +80,17 @@ All data lives in **one Google Sheet** that you own. You can open it any time to
 - **Other brands later**: add a prefix in `BRAND_PREFIX` (top of both files), e.g. `OO: 'Oakley'`. Reading those brands' codes from DOs needs a small change to the code pattern.
 - **Reading DOs depends on scan quality.** Flat, well-lit photos work best. Long DOs: upload each page as its own photo. Staff must always check the result before saving.
 
+## Updating the server (one tap)
+
+One-time setup (computer or Safari "Request Desktop Website"):
+1. Switch on the **Apps Script API**: script.google.com/home/usersettings → Google Apps Script API → On.
+2. Apps Script → ⚙️ Project Settings → tick **Show "appsscript.json" manifest file in editor**. Open `appsscript.json`, replace everything with the `appsscript.json` from this repository, Save.
+3. Paste the newest Code.gs, Save.
+4. Choose **setupAutoUpdate** in the function list → ▷ Run → Allow. The log says "OK: Apps Script API works".
+5. Deploy → Manage deployments → ✏️ → New version → Deploy (the last time by hand).
+
+After that: Stock Finder → **More → Server → Update server** (Admins only). It takes Code.gs only from this repository's main branch, keeps Index.html and appsscript.json, publishes a new version on the same web address and records "SERVER UPDATE" in the Log tab. If anything fails, the running version stays.
+
 ## Monthly stock take
 
 Report → **Stock take**. Anyone who works for the shop (Staff too) can count.
