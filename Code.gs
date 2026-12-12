@@ -42,7 +42,11 @@ var TR_HEAD = ['ID', 'Requested', 'From', 'To', 'SKU', 'Qty', 'Status', 'Request
 var T = { ID: 0, REQ: 1, FROM: 2, TO: 3, SKU: 4, QTY: 5, STATUS: 6, BY: 7, NOTE: 8, APPBY: 9, APPAT: 10, RCVBY: 11, RCVAT: 12 };
 var COST_LETTERS = 'RODENSTICK'; // R=1 O=2 D=3 E=4 N=5 S=6 T=7 I=8 C=9 K=0
 // Model prefix -> brand. Add more brands here later (e.g. OO: 'Oakley').
-var BRAND_PREFIX = { RB: 'Ray-Ban', RX: 'Ray-Ban', RJ: 'Ray-Ban', RY: 'Ray-Ban' };
+var BRAND_PREFIX = { RB: 'Ray-Ban', RX: 'Ray-Ban', RJ: 'Ray-Ban', RY: 'Ray-Ban', RW: 'Ray-Ban Meta',
+  OO: 'Oakley', OX: 'Oakley', OJ: 'Oakley', OY: 'Oakley', OW: 'Oakley Meta', PR: 'Prada', PS: 'Prada', MU: 'Miu Miu',
+  VO: 'Vogue Eyewear', OV: 'Oliver Peoples', HC: 'Coach', EA: 'Emporio Armani', AX: 'Armani Exchange', SK: 'Swarovski' };
+var SHEET_INVOICES = 'Invoices';
+var INV_HEAD = ['Invoice', 'Date', 'Supplier', 'Shop', 'Lines', 'Qty', 'Amount', 'SavedBy', 'SavedAt', 'Ref'];
 var SCAN_FOLDER = 'Stock Finder - DO scans', PHOTO_FOLDER = 'Stock Finder - photos';
 
 /* ---------------- web app ---------------- */
@@ -66,7 +70,7 @@ var API = {
   api_cancelRequest: api_cancelRequest, api_notifications: api_notifications, api_markSeen: api_markSeen,
   api_tgStatus: api_tgStatus, api_tgLink: api_tgLink, api_tgCheck: api_tgCheck, api_tgUnlink: api_tgUnlink,
   api_takeState: api_takeState, api_takeStart: api_takeStart, api_takeSave: api_takeSave, api_takeSubmit: api_takeSubmit,
-  api_takeCancel: api_takeCancel, api_serverInfo: api_serverInfo, api_updateServer: api_updateServer
+  api_takeCancel: api_takeCancel, api_invoiceCheck: api_invoiceCheck, api_serverInfo: api_serverInfo, api_updateServer: api_updateServer
 };
 
 function doPost(e) {
@@ -100,6 +104,7 @@ function setup() {
   sheetOrCreate_(SHEET_LOGINS, LOGIN_HEAD);
   sheetOrCreate_(SHEET_TRANSFERS, TR_HEAD);
   sheetOrCreate_(SHEET_REQ, REQ_HEAD);
+  sheetOrCreate_(SHEET_INVOICES, INV_HEAD);
 }
 
 /* ---------------- normalising ---------------- */
@@ -107,7 +112,7 @@ function setup() {
 function normModel(s) {
   s = String(s || '').toUpperCase().replace(/\s+/g, '');
   // Luxottica prints 0RB2140; some POS print ORB2140 (letter O), OR2140F or OB4105
-  return s.replace(/^[0O](?=R[BXJY]?\d|R[BXJY]R?\d)/, '').replace(/^R(?=\d)/, 'RB');
+  return s.replace(/^[0O](?=R[BXJYW]?\d|R[BXJY]R?\d)/, '').replace(/^0(?=(?:O[OXJYW]|PR|PS|MU|VO|OV|HC|EA|AX|SK)\d)/, '').replace(/^R(?=\d)/, 'RB');
 }
 function normColour(s) { return String(s || '').toUpperCase().replace(/\s+/g, ''); }
 function normSize(s) { var m = String(s || '').match(/\d{2,3}/); return m ? m[0] : ''; }
@@ -263,7 +268,7 @@ function resolve_(st, it, create) {
   if (i < 0) {
     if (!key || create === false) return -1;
     var model = normModel(it.model || key.split(' ')[0]);
-    var r = [key, it.brand || brandOf(model), model, normColour(it.colour), normSize(it.size), upc, it.desc || '', '', '', ''];
+    var r = [key, it.brand || brandOf(model), model, normColour(it.colour), normSize(it.size), upc, it.desc || '', '', '', Number(it.cost) > 0 ? Number(it.cost) : ''];
     while (r.length < st.head.length) r.push(0);
     st.rows.push(r);
     i = st.rows.length - 1;
@@ -275,6 +280,16 @@ function resolve_(st, it, create) {
     if (it.desc && !row[C.DESC]) row[C.DESC] = it.desc;
   }
   return i;
+}
+
+/** Invoice price: the Cost column only goes up (a new frame takes the invoice price). Returns true when it changed. */
+function raiseCost_(st, i, cost) {
+  cost = Math.round(Number(cost) * 100) / 100;
+  if (!(cost > 0)) return false;
+  var old = Number(st.rows[i][C.COST]) || 0;
+  if (old >= cost) return false;
+  st.rows[i][C.COST] = cost;
+  return true;
 }
 
 function addQty_(st, i, shop, delta) {
@@ -295,7 +310,8 @@ function log_(entries) {
 function cleanLines_(lines) {
   return (lines || []).map(function (l) {
     return { sku: l.sku || '', model: l.model, colour: l.colour, size: l.size, upc: l.upc, desc: l.desc, qty: Math.round(Number(l.qty) || 0),
-      rcpt: String(l.rcpt || '').trim() };
+      rcpt: String(l.rcpt || '').trim(), cost: Number(l.cost) > 0 ? Math.round(Number(l.cost) * 100) / 100 : 0,
+      brand: String(l.brand || '').slice(0, 40) };
   }).filter(function (l) { return l.qty > 0 && (l.sku || l.model || l.upc); });
 }
 
@@ -476,7 +492,7 @@ function api_tgUnlink(auth) {
  * in appsscript.json (see SETUP.md). Only ever takes Code.gs from this fixed address; the other project
  * files (Index.html, appsscript.json) are kept as they are. If anything fails, the running version stays.
  */
-var SERVER_VERSION = '2026-12-07b';
+var SERVER_VERSION = '2026-12-12a';
 var UPDATE_SOURCE = 'https://raw.githubusercontent.com/adrianpdk1999-byte/iwg-stock/main/Code.gs';
 function verOf_(code) { var m = String(code).match(/var SERVER_VERSION = '([^']+)'/); return m ? m[1] : ''; }
 function scriptApi_(method, path, body) {
@@ -651,21 +667,62 @@ function api_recordSales(auth, lines, note, shop) {
   });
 }
 
-/** New stock arriving at a shop (from a supplier DO). */
-function api_receive(auth, lines, ref, shop) {
+/** New stock arriving at a shop (from a supplier DO or invoice). inv = {no, date, supplier, force} when read from an invoice. */
+function api_receive(auth, lines, ref, shop, inv) {
   var u = checkUser_(auth), code = shopFor_(u, shop);
   needManager_(u, 'record new stock');
   lines = cleanLines_(lines);
-  if (!u.admin) return createRequest_(u, code, 'STOCK IN', lines, ref ? 'DO ' + ref : 'New stock');
-  return withLock_(function () {
-    var st = loadStock_(), t = new Date(), out = [];
+  var no = inv && String(inv.no || ref || '').trim();
+  if (no) {
+    var dup = invoiceDup_(no);
+    if (dup && !inv.force) throw new Error('Invoice ' + no + ' was already entered for ' + dup.shop + ' by ' + dup.by + ' on ' + dup.at + '.');
+  }
+  var res;
+  if (!u.admin) res = createRequest_(u, code, 'STOCK IN', lines, (no ? 'Invoice ' + no : ref ? 'DO ' + ref : 'New stock'));
+  else res = withLock_(function () {
+    var st = loadStock_(), t = new Date(), out = [], costs = 0;
     lines.forEach(function (l) {
       var i = resolve_(st, l); if (i < 0) return;
-      out.push([t, code, 'RECEIVE', st.rows[i][C.SKU], l.qty, addQty_(st, i, code, l.qty), ref || '', u.name, '']);
+      out.push([t, code, 'RECEIVE', st.rows[i][C.SKU], l.qty, addQty_(st, i, code, l.qty), ref || no || '', u.name, no ? 'invoice ' + no : '']);
+      if (raiseCost_(st, i, l.cost)) costs++;
     });
     saveStock_(st); log_(out);
-    return { saved: out.length };
+    return { saved: out.length, costs: costs };
   });
+  if (no) {
+    var sh = sheetOrCreate_(SHEET_INVOICES, INV_HEAD);
+    sh.appendRow([no, String(inv.date || ''), String(inv.supplier || ''), code, lines.length,
+      lines.reduce(function (a, l) { return a + l.qty; }, 0),
+      Math.round(lines.reduce(function (a, l) { return a + l.qty * (l.cost || 0); }, 0) * 100) / 100,
+      u.name, new Date(), res.pending ? res.id : 'saved']);
+  }
+  return res;
+}
+
+/** The same invoice number saved before (a rejected or cancelled request does not count). */
+function invoiceDup_(no) {
+  var key = String(no).toUpperCase().replace(/[^A-Z0-9]/g, '');
+  if (!key) return null;
+  var sh = SpreadsheetApp.getActive().getSheetByName(SHEET_INVOICES);
+  if (!sh || sh.getLastRow() < 2) return null;
+  var rows = rows_(sh, INV_HEAD.length).filter(function (r) { return String(r[0]).toUpperCase().replace(/[^A-Z0-9]/g, '') === key; });
+  if (!rows.length) return null;
+  var reqs = null;
+  for (var k = rows.length - 1; k >= 0; k--) {
+    var r = rows[k], ref = String(r[9] || '');
+    if (/^RQ-/.test(ref)) {
+      reqs = reqs || requests_();
+      var rq = reqs.filter(function (x) { return x.id === ref; })[0];
+      if (rq && (rq.status === 'REJECTED' || rq.status === 'CANCELLED')) continue;
+    }
+    return { no: String(r[0]), shop: String(r[3]), by: String(r[7]), at: fmt_(r[8]), ref: ref === 'saved' ? '' : ref };
+  }
+  return null;
+}
+function api_invoiceCheck(auth, no) {
+  var u = checkUser_(auth);
+  needManager_(u, 'enter invoices');
+  return { dup: invoiceDup_(no) };
 }
 
 /** Step 1: a shop asks to send frames to another shop. Stock does not move yet. */
@@ -927,7 +984,8 @@ function createRequest_(u, shop, type, lines, reason) {
       if (!key) return;
       if (i < 0 && type !== 'STOCK IN' && type !== 'SOLD') throw new Error('Not in the stock list: ' + key);
       rows.push([id, t, shop, type, key, Number(l.qty) || 0, reason || '', 'PENDING', u.name, '', '',
-        JSON.stringify({ uid: u.id, model: l.model || '', colour: l.colour || '', size: l.size || '', upc: l.upc || '', desc: l.desc || '', rcpt: l.rcpt || '' })]);
+        JSON.stringify({ uid: u.id, model: l.model || '', colour: l.colour || '', size: l.size || '', upc: l.upc || '', desc: l.desc || '', rcpt: l.rcpt || '',
+          cost: l.cost || 0, brand: l.brand || '' })]);
     });
     if (!rows.length) throw new Error('Add at least one frame.');
     var sh = sheetOrCreate_(SHEET_REQ, REQ_HEAD);
@@ -992,10 +1050,10 @@ function api_decideRequest(auth, id, approve, reason) {
       var d = {}; try { d = JSON.parse(r[R.DET] || '{}'); } catch (e) {}
       var shop = String(r[R.SHOP]), type = String(r[R.TYPE]), q = Number(r[R.QTY]) || 0;
       if (st.col[shop] == null) throw new Error('Unknown shop ' + shop);
-      var i = resolve_(st, { sku: r[R.SKU], model: d.model, colour: d.colour, size: d.size, upc: d.upc, desc: d.desc }, type === 'STOCK IN' || type === 'SOLD');
+      var i = resolve_(st, { sku: r[R.SKU], model: d.model, colour: d.colour, size: d.size, upc: d.upc, desc: d.desc, brand: d.brand, cost: d.cost }, type === 'STOCK IN' || type === 'SOLD');
       if (i < 0) throw new Error('SKU not found: ' + r[R.SKU]);
       var who = String(r[R.BY]), note = String(r[R.REASON] || '') + ' · approved by ' + u.name;
-      if (type === 'STOCK IN') out.push([t, shop, 'RECEIVE', st.rows[i][C.SKU], q, addQty_(st, i, shop, q), id, who, note]);
+      if (type === 'STOCK IN') { out.push([t, shop, 'RECEIVE', st.rows[i][C.SKU], q, addQty_(st, i, shop, q), id, who, note]); raiseCost_(st, i, d.cost); }
       else if (type === 'SOLD') out.push([t, shop, 'SOLD', st.rows[i][C.SKU], -q, addQty_(st, i, shop, -q), d.rcpt || id, who, note]);
       else if (type === 'STOCK OUT') out.push([t, shop, 'STOCK OUT', st.rows[i][C.SKU], -q, addQty_(st, i, shop, -q), id, who, note]);
       else if (type === 'STOCK TAKE') {

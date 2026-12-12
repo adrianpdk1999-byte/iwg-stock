@@ -103,6 +103,14 @@ a.btn{text-decoration:none}
 .newfields{display:grid;grid-template-columns:1.3fr 1fr .7fr;gap:6px;margin-top:6px}
 .newfields input{padding:7px 8px;font-size:14px}
 .newfields .upc{grid-column:1/-1}
+.invf{display:flex;flex-wrap:wrap;gap:6px 10px;align-items:flex-end;margin-top:6px;font-size:13px}
+.invf label{display:flex;flex-direction:column;margin:0;font-size:12px;color:var(--muted)}
+.invf input{width:84px;padding:6px 8px;font-size:14px}
+.invf select{padding:6px 8px;font-size:14px;max-width:150px}
+label.chk{display:flex;flex-direction:row;align-items:center;gap:6px;margin:6px 0 0;font-size:14px;color:inherit}
+label.chk input{width:auto;margin:0}
+label.chk.ok{font-weight:600}
+.line.flag{background:var(--warn-bg);margin:0 -10px;padding-left:10px;padding-right:10px}
 .x{border:0;background:none;color:var(--muted);font-size:20px;padding:0 6px}
 .msg{padding:10px 12px;border-radius:10px;margin:10px 0;font-size:14px}
 .msg.ok{background:var(--ok-bg);color:var(--ok)}
@@ -181,7 +189,7 @@ b.neg{color:var(--bad)}
 
 <script>
 /* Watchdog: a separate script, so it still runs if the main script fails. Shows the error on screen. */
-window.SF_VERSION = '2026-12-07b';
+window.SF_VERSION = '2026-12-12a';
 window.SF_ERRORS = [];
 window.addEventListener('error', function (e) {
   window.SF_ERRORS.push((e.message || 'Error') + (e.lineno ? ' (line ' + e.lineno + ')' : ''));
@@ -198,8 +206,13 @@ setTimeout(function () {
 <script>
 window.SF_STARTED = true;
 /* ============ shared helpers (same rules as Code.gs) ============ */
-const BRAND_PREFIX = {RB:'Ray-Ban', RX:'Ray-Ban', RJ:'Ray-Ban', RY:'Ray-Ban', RW:'Ray-Ban', OO:'Oakley', OX:'Oakley', OJ:'Oakley', OY:'Oakley', OW:'Oakley'};
-const normModel = s => String(s||'').toUpperCase().replace(/\s+/g,'').replace(/^[0O](?=R[BXJYW]?\d|R[BXJY]R?\d)/,'').replace(/^0(?=O[OXJYW]\d)/,'').replace(/^R(?=\d)/,'RB');
+const BRAND_PREFIX = {RB:'Ray-Ban', RX:'Ray-Ban', RJ:'Ray-Ban', RY:'Ray-Ban', RW:'Ray-Ban Meta', OO:'Oakley', OX:'Oakley', OJ:'Oakley', OY:'Oakley', OW:'Oakley Meta',
+  PR:'Prada', PS:'Prada', MU:'Miu Miu', VO:'Vogue Eyewear', OV:'Oliver Peoples', HC:'Coach', EA:'Emporio Armani', AX:'Armani Exchange', SK:'Swarovski'};
+const normModel = s => String(s||'').toUpperCase().replace(/\s+/g,'').replace(/^[0O](?=R[BXJYW]?\d|R[BXJY]R?\d)/,'').replace(/^0(?=(?:O[OXJYW]|PR|PS|MU|VO|OV|HC|EA|AX|SK)\d)/,'').replace(/^R(?=\d)/,'RB');
+/** Whole-ringgit cost to letters (RODENSTICK = 1234567890): 384.48 -> DIE. */
+const costCode = n => { n = Math.round(Number(n)); return n > 0 ? String(n).split('').map(d => 'RODENSTICK'.charAt((+d + 9) % 10)).join('') : ''; };
+/** RSP: cost x 4, up to the next RM10. */
+const rspOf = n => { n = Number(n); return n > 0 ? Math.ceil(Math.round(n * 400) / 1000) * 10 : 0; };
 const normColour = s => String(s||'').toUpperCase().replace(/\s+/g,'');
 const normSize = s => (String(s||'').match(/\d{2,3}/)||[''])[0];
 const normUpc = s => String(s||'').replace(/\D/g,'');
@@ -249,7 +262,103 @@ function parseDO(text){
   });
   return lines;
 }
-if (typeof module !== 'undefined') module.exports = {parseCodes, parseDO, guessQty, normModel, skuKey};
+/* ---------- supplier invoice (Luxottica layout) ---------- */
+const BRANDS = ['Ray-Ban','Oakley','Ray-Ban Meta','Oakley Meta','Prada','Miu Miu','Vogue Eyewear','Oliver Peoples','Coach','Emporio Armani','Armani Exchange','Swarovski'];
+const BRAND_CODE = {'Ray-Ban':'RAY','Oakley':'OAK','Ray-Ban Meta':'RBM','Oakley Meta':'OKM','Prada':'PRA','Miu Miu':'MIU','Vogue Eyewear':'VOG',
+  'Oliver Peoples':'OPE','Coach':'COA','Emporio Armani':'EMP','Armani Exchange':'AXE','Swarovski':'SWA'};
+const CATEGORIES = ['Optical frame','Sunglasses','Smart glasses','Kids'];
+const MATERIAL = {PT:'Plastic', MT:'Metal', AC:'Acetate'};
+// Luxottica model prefixes for the brands we carry (0 in front, e.g. 0RB2140, 0PR 17WS, 0OW8002E0)
+const INV_MODEL_RE = /(?:^|[^A-Z0-9])0?(RB|RX|RJ|RY|RW|OO|OX|OJ|OY|OW|PR|PS|MU|VO|OV|HC|EA|AX|SK)\s?(\d[0-9A-Z]{1,6})(?![A-Z0-9])/;
+const brandCode = b => BRAND_CODE[b] || String(b||'').replace(/[^A-Za-z]/g,'').slice(0,3).toUpperCase();
+/** Description for the POS: brand code + model + colour + size, e.g. RAY RB2140 901 50 */
+const posDesc = l => [brandCode(l.brand || brandOf(l.model)), normModel(l.model), normColour(l.colour), normSize(l.size)].filter(Boolean).join(' ');
+/** In-store EAN-13 (starts with 2, so it never clashes with a maker's barcode) made from the SKU. */
+function storeUpc(key){
+  let h = 0; for (const ch of String(key)) h = (h * 131 + ch.charCodeAt(0)) % 1e11;
+  const d = '2' + String(h).padStart(11, '0');
+  let s = 0; for (let i = 0; i < 12; i++) s += (+d[i]) * (i % 2 ? 3 : 1);
+  return d + ((10 - s % 10) % 10);
+}
+const money = s => Number(String(s).replace(/,/g,''));
+/** Prices in order (dates and 8-digit customs codes left out). */
+const priceList = s => (String(s).replace(/\b\d{1,2}[.\/-]\d{1,2}[.\/-]\d{2,4}\b/g,' ').replace(/\b\d{8}\b/g,' ')
+  .match(/(?<![\d.])\d{1,3}(?:,\d{3})*\.\d{2}(?![\d.])/g) || []).map(money);
+/** Colour/size cell: "2077 54", "601/9A49", "80020751" -> colour + 2-digit size at the end. */
+function splitColourSize(s){
+  s = String(s||'').toUpperCase().trim().replace(/\s*\/\s*/g,'/');
+  let m = s.match(/^([A-Z0-9\/]{1,8})\s+(\d{2})$/);
+  if (m) return {colour:m[1], size:m[2]};
+  m = s.replace(/\s+/g,'').match(/^([A-Z0-9\/]{1,8}?)(\d{2})$/);
+  return m ? {colour:m[1], size:m[2]} : {colour:s.replace(/\s+/g,''), size:''};
+}
+/** Reads the invoice text: header (number, date) and one line per frame. Free / dummy POs are skipped. */
+function parseInvoice(text){
+  const raw = String(text||'').replace(/\r/g,'');
+  const T = raw.toUpperCase();
+  const inv = {no:'', date:'', supplier:/LUXOTTICA/.test(T) ? 'Luxottica' : '', lines:[], skipped:[]};
+  let m = T.match(/\b(?:P_)?(\d{9,11}\/20\d{2})\b/) || T.match(/INVOICE\s*(?:NO\.?|NUMBER|N\.)\s*:?\s*([A-Z0-9\/_-]{5,})/);
+  if (m) inv.no = m[1];
+  m = T.match(/\bDATE\b[^0-9]{0,20}(\d{1,2})[.\/-](\d{1,2})[.\/-](20\d{2})/) || T.match(/\b(\d{1,2})[.\/-](\d{1,2})[.\/-](20\d{2})\b/);
+  if (m) inv.date = m[1].padStart(2,'0') + '.' + m[2].padStart(2,'0') + '.' + m[3];
+  // Sections start at "PO Number"; a section whose PO says DUMMY (or FOC / FREE) is skipped.
+  const marks = [];
+  const poRe = /PO\s*NUMBER[^\n]*/g; let p;
+  while ((p = poRe.exec(T))) marks.push({at:p.index, skip:/DUMMY|\bFOC\b|FREE OF CHARGE/.test(p[0])});
+  const skipAt = i => { let s = false; marks.forEach(k => { if (k.at <= i) s = k.skip; }); return s; };
+  // One frame per barcode: read from its barcode up to the next one.
+  const rows = [];
+  const upcRe = /(?<![0-9])(\d{12,13})(?![0-9])/g, hits = [];
+  while ((p = upcRe.exec(T))) hits.push({upc:p[1], at:p.index});
+  hits.forEach((h, n) => {
+    const end = n + 1 < hits.length ? hits[n+1].at : Math.min(T.length, h.at + 400);
+    let w = T.slice(h.at + h.upc.length, end);
+    const cut = w.search(/PO\s*NUMBER|TOTAL|BRAND AND MATERIAL|SHIPMENT|\n\s*\n\s*\n/); if (cut > 0) w = w.slice(0, cut);
+    const l = {upc:h.upc, model:'', colour:'', size:'', desc:'', cat:'', mat:'', qty:1, cost:0};
+    const mm = w.match(INV_MODEL_RE);
+    if (mm){
+      l.model = normModel(mm[1] + mm[2]).replace(/(\d)E0$/,'$1');
+      const after = w.slice(mm.index + mm[0].length);
+      const cs = after.match(/^\s*(?!0?(?:R[BXJYW]|O[OXJYW]|PR|PS|MU|VO|OV|HC|EA|AX|SK)\d)([A-Z0-9\/]{1,8}(?:\s+\d{2})?)(?=\s|$)/);
+      if (cs){ const c = splitColourSize(cs[1]); l.colour = c.colour; l.size = c.size; }
+    }
+    const dm = w.match(/(SUNGLASSES|FRAMES?|OPHTHALMIC|GLASSES)[A-Z ]*?(?:-\s*(PT|MT|AC))?(?=\s|$)/);
+    if (dm){ l.desc = dm[0].trim(); if (dm[2]) l.mat = MATERIAL[dm[2]]; }
+    if (!l.mat){ const mt = w.match(/-\s*(PT|MT|AC)\b/); if (mt) l.mat = MATERIAL[mt[1]]; }
+    l.brand = /^RW/.test(l.model) ? 'Ray-Ban Meta' : /^OW/.test(l.model) ? 'Oakley Meta' : brandOf(l.model);
+    l.cat = /^(RW|OW)/.test(l.model) ? 'Smart glasses' : /SUN/.test(l.desc) ? 'Sunglasses' : /FRAME|OPHTH/.test(l.desc) ? 'Optical frame' : /^(RX|OX|RY|OY)/.test(l.model) ? 'Optical frame' : '';
+    if (/^(RJ|RY|OJ|OY)/.test(l.model)) l.kids = true;
+    // qty + prices: "... NR 1 [disc] 137.05 137.05"
+    const q = w.match(/\b(?:NR|PC|PCS|EA|UN)\s+(\d{1,3})\b/);
+    const nums = priceList(w);
+    if (nums.length >= 2){ l.cost = nums[nums.length-2]; const amt = nums[nums.length-1];
+      l.qty = q ? +q[1] : (l.cost > 0 ? Math.max(1, Math.round(amt / l.cost)) : 1); }
+    else { if (nums.length) l.cost = nums[0]; if (q) l.qty = +q[1]; }
+    l.skip = skipAt(h.at);
+    rows.push(l);
+  });
+  // Scanner read the table column by column (all barcodes, then all models...): pair them up in order.
+  const allModels = [], mre = new RegExp(INV_MODEL_RE.source, 'g'); let q;
+  while ((q = mre.exec(T))){ allModels.push({model:normModel(q[1] + q[2]).replace(/(\d)E0$/,'$1'), end:q.index + q[0].length}); mre.lastIndex = q.index + q[0].length; }
+  if (rows.length > 1 && rows.filter(l => l.model).length < rows.length && allModels.length === rows.length){
+    const cells = T.slice(allModels[allModels.length-1].end).split('\n').map(x => x.trim())
+      .filter(x => /^[A-Z0-9\/]{1,8}(\s+\d{2})?$/.test(x) && /\d/.test(x) && !/^\d{8,}$/.test(x) && !/\.\d{2}$/.test(x));
+    const prices = priceList(T);
+    rows.forEach((l, i) => {
+      const cs = splitColourSize(cells[i] || '');
+      Object.assign(l, {model:allModels[i].model, colour:cs.colour, size:cs.size});
+      l.brand = /^RW/.test(l.model) ? 'Ray-Ban Meta' : /^OW/.test(l.model) ? 'Oakley Meta' : brandOf(l.model);
+      if (/^(RW|OW)/.test(l.model)) l.cat = 'Smart glasses';
+      l.cost = prices.length >= rows.length * 2 ? prices[i * 2] : 0;
+      l.qty = l.cost && prices.length >= rows.length * 2 ? Math.max(1, Math.round(prices[i * 2 + 1] / l.cost)) : 1;
+    });
+    inv.columns = true;
+  }
+  rows.forEach(l => { const s = l.skip; delete l.skip; (s ? inv.skipped : inv.lines).push(l); });
+  inv.isInvoice = hits.length > 0 && /UNIT\s*PRICE|HARM|INVOICE|PROFORMA/.test(T);
+  return inv;
+}
+if (typeof module !== 'undefined') module.exports = {parseCodes, parseDO, guessQty, normModel, skuKey, parseInvoice, posDesc, storeUpc, costCode, rspOf};
 
 /* ============ app ============ */
 const $ = s => document.querySelector(s);
@@ -288,8 +397,9 @@ const S = {
   io: 'in', outReason: 'Return to supplier', notif: null, rq: 'pending',
   rep: 'export', adjShop: '', adjReason: 'Stock-take count', adjNote: '', act: null,
   ex: Object.assign({shops:null, brand:'', only:true, cost:true, rsp:true, total:true, type:false, coming:false}, store.get('sf_ex', {})), af: {shop:'', type:'', from:'', to:'', q:''},
-  ref: '', toShop: '', note: '', ocrText: '', msg: {}, busy: false, imp: null
+  ref: '', toShop: '', note: '', ocrText: '', msg: {}, busy: false, imp: null, inv: store.get('sf_inv', null)
 };
+const saveInv = () => store.set('sf_inv', S.inv);
 const saveEx = () => store.set('sf_ex', {shops:S.ex.shops, brand:S.ex.brand, only:S.ex.only, cost:S.ex.cost, rsp:S.ex.rsp, total:S.ex.total, type:S.ex.type, coming:S.ex.coming});
 const saveLines = k => store.set('sf_' + k, S.lines[k]);
 
@@ -482,8 +592,9 @@ function lineEditor(k, allowNew){
            <input placeholder="Size 50" value="${esc(l.size||'')}" data-f="size" data-i="${i}" data-k="${k}" inputmode="numeric">
            <input class="upc" placeholder="UPC (optional)" value="${esc(l.upc||'')}" data-f="upc" data-i="${i}" data-k="${k}" inputmode="numeric">
          </div>`;
+    const ic = k==='recv' && l.inv ? invFields(l, i, !it) : '';
     const rc = k==='sold' ? `<div class="rcpt"><input placeholder="Receipt no. (required)" value="${esc(l.rcpt||'')}" data-f="rcpt" data-i="${i}" data-k="${k}" class="${S.rcptCheck && !String(l.rcpt||'').trim() ? 'missing' : ''}" autocomplete="off"></div>` : '';
-    return `<div class="line"><div>${head}${rc}</div>
+    return `<div class="line${l.inv && !it && !l.ok ? ' flag' : ''}"><div>${head}${rc}${ic}</div>
       <div class="qty"><button data-act="dec" data-i="${i}" data-k="${k}">−</button>
         <input value="${l.qty}" inputmode="numeric" data-f="qty" data-i="${i}" data-k="${k}">
         <button data-act="inc" data-i="${i}" data-k="${k}">+</button>
@@ -497,6 +608,22 @@ function lineEditor(k, allowNew){
     <div class="muted">${L.length} line${L.length===1?'':'s'} · ${total} frame${total===1?'':'s'}</div>`;
 }
 
+/* invoice details on a Stock in line: cost (drives cost code + RSP), max discount; new frames also brand, category and the owner's tick */
+function invFields(l, i, isNew){
+  const c = Number(l.cost) || 0;
+  const opt = (list, v) => '<option value="">—</option>' + list.map(x => `<option ${x===v?'selected':''}>${esc(x)}</option>`).join('');
+  return `<div class="invf">
+      <label>Cost RM<input value="${esc(l.cost||'')}" data-f="cost" data-i="${i}" data-k="recv" inputmode="decimal"></label>
+      <label>Max disc %<input value="${esc(l.maxDisc ?? 50)}" data-f="maxDisc" data-i="${i}" data-k="recv" inputmode="numeric"></label>
+      <span class="muted">${c ? `Code ${costCode(c)} · RSP RM${rspOf(c).toLocaleString('en-MY')}` : 'No cost read'}${l.mat ? ' · ' + esc(l.mat) : ''}</span>
+    </div>${isNew ? `<div class="invf">
+      <label>Brand<select data-f="brand" data-i="${i}" data-k="recv">${opt(BRANDS, l.brand)}</select></label>
+      <label>Category<select data-f="cat" data-i="${i}" data-k="recv">${opt(CATEGORIES, l.cat)}</select></label>
+      <label class="chk"><input type="checkbox" data-f="kids" data-i="${i}" data-k="recv" ${l.kids?'checked':''}> Kids</label>
+    </div>
+    <label class="chk ok"><input type="checkbox" data-f="ok" data-i="${i}" data-k="recv" ${l.ok?'checked':''}> Checked: add as a new SKU</label>` : ''}`;
+}
+
 function soldView(){
   const d = new Date().toLocaleDateString([], {weekday:'short', day:'numeric', month:'short'});
   return `<h2>Sold today · ${esc(shopName(S.shop))}</h2>${workSel()}
@@ -508,6 +635,19 @@ function soldView(){
     ${msg('sold')}
     <p><button class="btn wide" data-act="saveSold" ${S.busy||!S.lines.sold.length?'disabled':''}>${isStaff() ? 'Send sales for approval' : 'Save sales &amp; deduct stock'}</button></p>
     ${isStaff() ? myPending(['SOLD']) : ''}`;
+}
+
+function invCard(){
+  const v = S.inv; if (!v) return '';
+  const newN = S.lines.recv.filter(l => l.inv && !(l.sku && S.bySku[l.sku])).length, okN = S.lines.recv.filter(l => l.inv && !(l.sku && S.bySku[l.sku]) && l.ok).length;
+  const amt = S.lines.recv.reduce((a, l) => a + (Number(l.cost)||0) * (+l.qty||0), 0);
+  return `<div class="card"><div class="row" style="justify-content:space-between"><b>Invoice ${esc(S.ref || v.no || '')}</b><button class="x" data-act="invClear" aria-label="Clear invoice">×</button></div>
+    <div class="muted">${esc(v.supplier || 'Supplier')} · dated ${esc(v.date || '?')} · RM${amt.toLocaleString('en-MY', {minimumFractionDigits:2, maximumFractionDigits:2})} for the lines below</div>
+    <label>Invoice date</label><input id="invDate" value="${esc(v.date||'')}" placeholder="dd.mm.yyyy">
+    ${v.dup ? `<div class="msg err">Already entered: invoice ${esc(v.dup.no)} was saved for ${esc(v.dup.shop)} by ${esc(v.dup.by)} on ${esc(v.dup.at)}${v.dup.ref ? ' (' + esc(v.dup.ref) + ')' : ''}. Check before saving again.</div>` : ''}
+    ${v.skipped ? `<div class="muted">Skipped ${v.skipped} free / dummy line(s).</div>` : ''}
+    ${newN ? `<div class="msg warn">${newN} frame(s) are not in the stock list yet (marked yellow). Check brand, model, colour and size, then tick "Checked" on each. ${okN}/${newN} checked.</div>` : ''}
+    <p class="muted" style="margin:6px 0 0">Saving also updates each frame's cost when the invoice price is higher (cost code and RSP follow). New frames take the invoice price.</p></div>`;
 }
 
 function recvView(){
@@ -524,15 +664,17 @@ function recvView(){
     <p><button class="btn wide" data-act="saveOut" ${S.busy||!S.lines.out.length?'disabled':''}>${isMgr() ? 'Send for approval' : 'Remove from ' + esc(shopName(S.shop)) + ' stock'}</button></p>`;
   return `<h2>Stock in · ${esc(shopName(S.shop))}</h2>${workSel()}${seg}${note}
     ${myPending(['STOCK IN'])}
-    <div class="card"><b>Scan the delivery order</b>
-      <p class="muted" style="margin:4px 0 8px">Take clear photos of each DO page (flat, good light) or choose a PDF. The items found are added below for you to check.</p>
+    <div class="card"><b>Scan the invoice or delivery order</b>
+      <p class="muted" style="margin:4px 0 8px">On the phone use Scan document (all pages in one PDF), or take clear photos of each page. The frames found are added below for you to check. Free / dummy lines are skipped.</p>
       <input type="file" id="doFile" accept="image/*,application/pdf" multiple>
-      <p style="margin:8px 0 0"><button class="btn small" data-act="ocr" ${S.busy?'disabled':''}>Read DO</button>
+      <p style="margin:8px 0 0"><button class="btn small" data-act="ocr" ${S.busy?'disabled':''}>Read invoice / DO</button>
       ${S.ocrText ? '<button class="btn alt small" data-act="showOcr">See scanned text</button>' : ''}</p>
       ${msg('ocr')}</div>
     <label>DO / invoice number</label><input id="ref" value="${esc(S.ref)}" placeholder="e.g. DO-123456">
+    ${invCard()}
     <label>Items received</label>
     ${lineEditor('recv', true)}
+    ${S.lines.recv.some(l => l.inv) ? `<p style="margin:6px 0 0"><button class="btn alt small" data-act="exPos">Export list for POS (Excel)</button></p>` : ''}
     ${msg('recv')}
     <p><button class="btn wide" data-act="saveRecv" ${S.busy||!S.lines.recv.length?'disabled':''}>${isMgr() ? 'Send for approval' : 'Add to ' + esc(shopName(S.shop)) + ' stock'}</button></p>`;
 }
@@ -984,8 +1126,50 @@ function addLine(k, it, qty){
   saveLines(k);
 }
 function linesForServer(k){
-  return S.lines[k].map(l => l.sku && S.bySku[l.sku] ? {sku:l.sku, qty:+l.qty}
-    : {model:l.model, colour:l.colour, size:l.size, upc:l.upc, desc:l.desc, qty:+l.qty});
+  return S.lines[k].map(l => {
+    if (l.sku && S.bySku[l.sku]) return l.inv ? {sku:l.sku, qty:+l.qty, cost:+l.cost||0} : {sku:l.sku, qty:+l.qty};
+    if (!l.inv) return {model:l.model, colour:l.colour, size:l.size, upc:l.upc, desc:l.desc, qty:+l.qty};
+    return {model:l.model, colour:l.colour, size:l.size, upc:normUpc(l.upc) || storeUpc(skuKey(l.model, l.colour, l.size)),
+      desc:posDesc(l), brand:l.brand || brandOf(l.model), cost:+l.cost||0, qty:+l.qty};
+  });
+}
+/** Invoice lines -> Stock in list. Known frames by barcode or model/colour/size; the rest wait for the owner's tick. */
+function addInvoiceLines(found){
+  let known = 0, fresh = 0;
+  found.forEach(f => {
+    const it = (f.upc && S.byUpc[normUpc(f.upc)]) || S.bySku[skuKey(f.model, f.colour, f.size)];
+    const extra = {inv:true, cost:f.cost || '', maxDisc:50, mat:f.mat || '', cat:f.cat || '', invUpc:f.upc || ''};
+    if (it){
+      known++;
+      const ex = S.lines.recv.find(l => l.sku === it.sku);
+      if (ex){ ex.qty += f.qty || 1; Object.assign(ex, extra, {cost: Math.max(+ex.cost||0, +f.cost||0) || ''}); }
+      else S.lines.recv.push(Object.assign({sku:it.sku, qty:f.qty || 1}, extra));
+    } else {
+      fresh++;
+      S.lines.recv.push(Object.assign({model:f.model, colour:f.colour, size:f.size, upc:f.upc, qty:f.qty || 1, brand:f.brand || '', kids:!!f.kids, ok:false}, extra));
+    }
+  });
+  saveLines('recv');
+  return {known, fresh};
+}
+/** Stock-in list in the POS field order. */
+async function exportPos(){
+  await ensureXLSX();
+  const head = ['UPC / barcode','Brand','Model','Colour','Size','Description','Cost code','Qty','Cost per frame','Total','RSP','Max discount %'];
+  const rows = S.lines.recv.map(l => {
+    const it = l.sku && S.bySku[l.sku];
+    const x = it ? {model:it.model, colour:it.colour, size:it.size, brand:it.brand || brandOf(it.model), upc:it.upc} : {model:normModel(l.model), colour:normColour(l.colour), size:normSize(l.size), brand:l.brand || brandOf(l.model), upc:l.upc};
+    const upc = normUpc(x.upc) || normUpc(l.invUpc) || storeUpc(skuKey(x.model, x.colour, x.size));
+    const c = Number(l.cost) || 0, q = +l.qty || 0;
+    return [upc, x.brand, x.model, x.colour, x.size, posDesc(x), costCode(c), q, c || '', c ? Math.round(c * q * 100) / 100 : '', rspOf(c) || '', l.maxDisc ?? 50];
+  });
+  const no = S.ref || (S.inv && S.inv.no) || '';
+  const title = [[`Stock in · ${shopName(S.shop)} · invoice ${no}${S.inv && S.inv.date ? ' · ' + S.inv.date : ''}`], []];
+  const ws = XLSX.utils.aoa_to_sheet(title.concat([head], rows, [[], ['Total', '', '', '', '', '', '', rows.reduce((a, r) => a + r[7], 0), '', Math.round(rows.reduce((a, r) => a + (+r[9]||0), 0) * 100) / 100]]));
+  ws['!cols'] = [16,14,10,10,6,26,10,6,12,12,9,12].map(w => ({wch:w}));
+  rows.forEach((r, i) => { const a = XLSX.utils.encode_cell({r: i + 3, c: 0}); if (ws[a]) { ws[a].t = 's'; ws[a].v = String(r[0]); } });
+  const wb = XLSX.utils.book_new(); XLSX.utils.book_append_sheet(wb, ws, 'Stock in');
+  XLSX.writeFile(wb, `StockIn-${String(no || 'list').replace(/[^\w.-]+/g, '_')}-${stamp()}.xlsx`);
 }
 function badNewLines(k){ return S.lines[k].filter(l => !(l.sku && S.bySku[l.sku]) && !normModel(l.model)).length; }
 
@@ -995,7 +1179,7 @@ async function submit(k, fn, args, okText){
   S.busy = true; S.msg[k] = null; render();
   try {
     const r = await call(fn, ...args);
-    S.lines[k] = []; saveLines(k); S.note = ''; if (k==='recv') { S.ref = ''; S.ocrText = ''; }
+    S.lines[k] = []; saveLines(k); S.note = ''; if (k==='recv') { S.ref = ''; S.ocrText = ''; S.inv = null; saveInv(); }
     await loadData();
     S.msg[k] = {t:'ok', s:okText(r)};
   } catch(e){ S.msg[k] = {t:'err', s:'Not saved: ' + e.message}; }
@@ -1179,9 +1363,23 @@ async function handleClick(e, t){
     S.busy = false; render(); return;
   }
   if (a==='saveRecv'){
-    if (!await ask(`Add these frames to ${shopName(S.shop)} stock?`)) return;
-    return submit('recv', 'api_receive', [S.auth, linesForServer('recv'), S.ref, S.shop], r => r.pending ? `Sent for approval: ${r.id} (${r.lines} line(s)). Stock changes when the owner approves.` : `Added ${r.saved} line(s) to stock.`);
+    const unchecked = S.lines.recv.filter(l => l.inv && !(l.sku && S.bySku[l.sku]) && !l.ok).length;
+    if (unchecked && isAdmin()){ S.msg.recv = {t:'err', s:`Tick "Checked" on the ${unchecked} new frame(s) (yellow) first, or remove them.`}; return render(); }
+    const inv = S.inv ? {no: S.ref || S.inv.no, date: S.inv.date, supplier: S.inv.supplier} : null;
+    let force = false;
+    if (inv && inv.no){
+      try { const d = await call('api_invoiceCheck', S.auth, inv.no); S.inv.dup = d.dup || null; saveInv(); } catch(e){}
+      if (S.inv.dup){
+        if (!await ask(`Invoice ${inv.no} was already entered.\nSaved for ${S.inv.dup.shop} by ${S.inv.dup.by} on ${S.inv.dup.at}. Save it again anyway?`, null, 'Save again')) return render();
+        force = true;
+      }
+    }
+    if (!await ask(`Add these frames to ${shopName(S.shop)} stock?` + (unchecked ? `\n${unchecked} new frame(s) go to the owner to check.` : ''))) return;
+    if (inv) inv.force = force;
+    return submit('recv', 'api_receive', [S.auth, linesForServer('recv'), S.ref, S.shop, inv], r => (r.pending ? `Sent for approval: ${r.id} (${r.lines} line(s)). Stock changes when the owner approves.` : `Added ${r.saved} line(s) to stock.`) + (r.costs ? ` Cost updated on ${r.costs} frame(s).` : ''));
   }
+  if (a==='exPos'){ await exportPos(); return; }
+  if (a==='invClear'){ S.lines.recv = S.lines.recv.filter(l => !l.inv); saveLines('recv'); S.inv = null; saveInv(); S.ref = ''; render(); return; }
   if (a==='saveXfer'){
     if (!S.toShop){ S.msg.xfer = {t:'err', s:'Choose the shop you are sending to.'}; return render(); }
     if (!await ask(`Ask the owner to approve sending these frames from ${shopName(S.shop)} to ${shopName(S.toShop)}?`)) return;
@@ -1197,6 +1395,18 @@ async function handleClick(e, t){
         b64: f.type==='application/pdf' ? await fileB64(f) : await imageB64(f, 2400, 0.9)});
       const r = await call('api_ocr', S.auth, payload, S.shop);
       S.ocrText = r.text;
+      const inv = parseInvoice(r.text);
+      if (inv.isInvoice){
+        const n = addInvoiceLines(inv.lines);
+        S.inv = {no:inv.no, date:inv.date, supplier:inv.supplier, skipped:inv.skipped.length, dup:null};
+        if (inv.no && !S.ref) S.ref = inv.no;
+        if (S.ref){ try { const d = await call('api_invoiceCheck', S.auth, S.ref); S.inv.dup = d.dup || null; } catch(e){} }
+        saveInv();
+        const sum = inv.lines.reduce((a, l) => a + l.qty, 0);
+        S.msg.ocr = inv.lines.length ? {t:'warn', s:`Invoice ${inv.no || '(number not found)'}: ${inv.lines.length} line(s), ${sum} frame(s): ${n.known} known, ${n.fresh} new.${inv.skipped.length ? ` Skipped ${inv.skipped.length} free / dummy line(s).` : ''}${inv.columns ? ' The scan was read column by column: check every line.' : ''} Check against the paper before saving.`}
+          : {t:'err', s:`No paid frames found on this invoice${inv.skipped.length ? ` (${inv.skipped.length} free / dummy line(s) skipped)` : ''}.`};
+        S.busy = false; render(); return;
+      }
       const found = parseDO(r.text);
       let matched = 0, fresh = 0, unknownUpc = 0;
       found.forEach(l => {
@@ -1274,7 +1484,9 @@ function questionFor(a, t){
     tgLink: ['Open Telegram to connect ' + (S.auth ? S.auth.name : '') + '?'],
     tgCheck: ['Check the Telegram connection?'],
     srvUpdate: ['Update the server to the newest version?\nTakes about 10 seconds. Everyone keeps working; if it fails, nothing changes.', null, 'Update'],
-    ocr: ['Read the delivery order photo?'],
+    ocr: ['Read the invoice / delivery order?'],
+    exPos: ['Download the stock-in list for the POS?'],
+    invClear: ['Clear the invoice and every line read from it?', null, 'Clear'],
     notifGo: ['Open the approvals list?'],
   }[a];
   if (['tkOk','tkUndo','tkInc','tkDec'].includes(a)) return null;     // counting: fast, no questions
@@ -1293,7 +1505,7 @@ function questionFor(a, t){
 let PEND_DETAILS = '';
 const _ask = ask;
 ask = (text, details, yes, field) => { const d = details || PEND_DETAILS; PEND_DETAILS = ''; return _ask(text, d, yes, field); };
-const NO_WAIT = new Set(['tkOk','tkUndo','tkInc','tkDec','brand','branch','shopPanel','pg','close','io','rep','tkFilter','exAll','exNone','actShow','showOcr','inc','dec','addnew']);
+const NO_WAIT = new Set(['tkOk','tkUndo','tkInc','tkDec','brand','branch','shopPanel','pg','close','io','rep','tkFilter','exAll','exNone','actShow','showOcr','inc','dec','addnew','invClear']);
 document.addEventListener('click', async e => {
   if (e.target.closest('#ask')) return;
   const t = e.target.closest('[data-act],[data-open],[data-tab],[data-pick]');
@@ -1313,6 +1525,10 @@ document.addEventListener('input', e => {
   const t = e.target;
   if (t.id==='q'){ S.q = t.value; S.page = 1; renderResults(); return; }
   if (t.id==='add'){ clearTimeout(suggTimer); suggTimer = setTimeout(() => showSugg(t), 80); return; }
+  if (t.dataset.f && t.type==='checkbox'){
+    const l = S.lines[t.dataset.k][+t.dataset.i]; l[t.dataset.f] = t.checked; saveLines(t.dataset.k);
+    if (t.dataset.f==='ok'){ const p = window.scrollY; render(); window.scrollTo(0, p); } return;
+  }
   if (t.dataset.f){
     const l = S.lines[t.dataset.k][+t.dataset.i];
     l[t.dataset.f] = t.dataset.f==='qty' ? Math.max(0, parseInt(t.value) || 0) : t.dataset.f==='count' ? (t.value.trim()==='' ? '' : Math.max(0, parseInt(t.value) || 0)) : t.value;
@@ -1320,6 +1536,7 @@ document.addEventListener('input', e => {
   }
   if (t.dataset.f==='count'){ /* handled above */ }
   if (t.id==='ref') S.ref = t.value;
+  if (t.id==='invDate' && S.inv){ S.inv.date = t.value; saveInv(); }
   if (t.id==='adjNote') S.adjNote = t.value;
   if (t.id==='afQ') S.af.q = t.value;
   if (t.id==='tkQ'){ tk().q = t.value; clearTimeout(tkTimer); tkTimer = setTimeout(() => { const p = t.selectionStart; render(); const n = $('#tkQ'); if (n){ n.focus(); try { n.setSelectionRange(p, p); } catch(e){} } }, 150); return; }
@@ -1332,6 +1549,7 @@ document.addEventListener('change', async e => {
   if (t.id==='onlyNeg'){ S.onlyNeg = t.checked; S.page = 1; render(); }
   if (t.id==='toShop') S.toShop = t.value;
   if (t.dataset.f==='count') render();
+  if (t.dataset.f==='cost' || t.dataset.f==='brand'){ const p = window.scrollY; render(); window.scrollTo(0, p); }
   if (t.id && t.id.indexOf('exS_')===0){ const code = t.id.slice(4), cur = exShops().map(x => x.code);
     S.ex.shops = t.checked ? cur.concat(code) : cur.filter(c => c !== code); saveEx(); render(); }
   const exOpt = {exCost:'cost', exRsp:'rsp', exTotal:'total', exType:'type', exComing:'coming', exOnly:'only'}[t.id];
