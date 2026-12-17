@@ -49,6 +49,58 @@ var SHEET_INVOICES = 'Invoices';
 var INV_HEAD = ['Invoice', 'Date', 'Supplier', 'Shop', 'Lines', 'Qty', 'Amount', 'SavedBy', 'SavedAt', 'Ref'];
 var SCAN_FOLDER = 'Stock Finder - DO scans', PHOTO_FOLDER = 'Stock Finder - photos';
 
+/* ---------------- monthly stock take deadline ----------------
+ * Every shop submits one stock take a month, by the end of the day before the month's last day.
+ * Reminders from the 25th; after the deadline the shop stays "overdue" until it submits.
+ */
+var TAKE_REMIND_FROM = 25;
+function ymd_(d) { return Utilities.formatDate(d, Session.getScriptTimeZone(), 'yyyy-MM-dd'); }
+function takeDue_(st) {
+  var now = new Date(), tz = Session.getScriptTimeZone();
+  var y = Number(Utilities.formatDate(now, tz, 'yyyy')), m = Number(Utilities.formatDate(now, tz, 'MM')), day = Number(Utilities.formatDate(now, tz, 'dd'));
+  var last = new Date(y, m, 0).getDate(), dueDay = last - 1;
+  var monthStart = new Date(y, m - 1, 1), prevStart = new Date(y, m - 2, 1);
+  var T = takes_(), L = null, out = [];
+  st = st || loadStock_();
+  shops_().forEach(function (s) {
+    var rows = T.rows.filter(function (r) { return String(r[TK.SHOP]) === s.code; });
+    var sent = function (from) { return rows.some(function (r) { return (r[TK.STATUS] === 'SUBMITTED' || r[TK.STATUS] === 'DONE') && r[TK.FIN] instanceof Date && r[TK.FIN] >= from; }); };
+    // last month counts as missed only for a shop that already did stock takes before last month (new shops start clean)
+    var hadBefore = rows.some(function (r) { return (r[TK.STATUS] === 'SUBMITTED' || r[TK.STATUS] === 'DONE') && r[TK.FIN] instanceof Date && r[TK.FIN] < prevStart; });
+    var done = sent(monthStart), prevMissed = hadBefore && !sent(prevStart);
+    var open = rows.filter(function (r) { return r[TK.STATUS] === 'OPEN'; }).pop(), pct = 0;
+    if (open) {
+      L = L || rows_(sheetOrCreate_(SHEET_TAKE_LINES, TL_HEAD), TL_HEAD.length);
+      var c = st.col[s.code], need = {}, n = 0, got = 0;
+      st.rows.forEach(function (r) { if (r[C.SKU] && Number(r[c]) > 0) { need[String(r[C.SKU])] = 1; n++; } });
+      L.forEach(function (r) { if (String(r[TL.TAKE]) === String(open[TK.ID]) && r[TL.CNT] !== '' && need[String(r[TL.SKU])]) { got++; need[String(r[TL.SKU])] = 0; } });
+      pct = n ? Math.round(got * 100 / n) : 100;
+    }
+    out.push({ shop: s.code, name: s.name, done: done, open: !!open, pct: pct, overdue: !done && (day > dueDay || prevMissed) });
+  });
+  return { month: Utilities.formatDate(now, tz, 'MMMM yyyy'), due: dueDay + ' ' + Utilities.formatDate(now, tz, 'MMM'), day: day, dueDay: dueDay,
+    remind: day >= TAKE_REMIND_FROM, shops: out };
+}
+/** Once a day (first use after 9am), from the 25th: one stock-take summary to Admins; one overdue alert per shop. No timer needed. */
+function dailyCheck_() {
+  try {
+    var props = PropertiesService.getScriptProperties(), now = new Date(), today = ymd_(now);
+    if (props.getProperty('daily_done') === today || Number(Utilities.formatDate(now, Session.getScriptTimeZone(), 'H')) < 9) return;
+    props.setProperty('daily_done', today);
+    var D = takeDue_(), admins = users_().filter(function (x) { return x.active && x.admin; });
+    if (D.remind || D.shops.some(function (s) { return s.overdue; })) {
+      var lines = D.shops.map(function (s) {
+        return (s.done ? '✅ ' : s.overdue ? '🔴 ' : s.open ? '🟡 ' : '⚪ ') + s.name + ': ' + (s.done ? 'submitted' : (s.overdue ? 'OVERDUE · ' : '') + (s.open ? 'in progress ' + s.pct + '%' : 'not started'));
+      });
+      queuePush_(admins, '📋 Stock take ' + D.month + ' · due ' + D.due, lines.join('\n'), true);
+    }
+    D.shops.forEach(function (s) {
+      var k = 'overdue_' + today.slice(0, 7) + '_' + s.shop;
+      if (s.overdue && !props.getProperty(k)) { props.setProperty(k, '1'); queuePush_(admins, '🔴 Stock take overdue · ' + s.name, s.name + ' has not submitted the stock take for ' + D.month + ' (due ' + D.due + ').', true); }
+    });
+  } catch (e) { /* never blocks the request */ }
+}
+
 /* ---------------- web app ---------------- */
 
 function doGet(e) {
@@ -70,7 +122,8 @@ var API = {
   api_cancelRequest: api_cancelRequest, api_notifications: api_notifications, api_markSeen: api_markSeen,
   api_tgStatus: api_tgStatus, api_tgLink: api_tgLink, api_tgCheck: api_tgCheck, api_tgUnlink: api_tgUnlink,
   api_takeState: api_takeState, api_takeStart: api_takeStart, api_takeSave: api_takeSave, api_takeSubmit: api_takeSubmit,
-  api_takeCancel: api_takeCancel, api_invoiceCheck: api_invoiceCheck, api_serverInfo: api_serverInfo, api_updateServer: api_updateServer
+  api_takeCancel: api_takeCancel, api_invoiceCheck: api_invoiceCheck, api_confirmSent: api_confirmSent,
+  api_saleGaps: api_saleGaps, api_fixSaleGap: api_fixSaleGap, api_staffNames: api_staffNames, api_setPerson: api_setPerson, api_serverInfo: api_serverInfo, api_updateServer: api_updateServer
 };
 
 function doPost(e) {
@@ -80,6 +133,7 @@ function doPost(e) {
     var fn = API[req.fn];
     if (!fn) throw new Error('Unknown action ' + req.fn + '. The server code may be out of date.');
     out = { ok: true, result: fn.apply(null, req.args || []) };
+    if (req.fn !== 'api_login') dailyCheck_();
   } catch (err) { out = { ok: false, error: String(err && err.message || err) }; }
   if (out.ok) flushPush_(); else PUSHQ_ = [];   // notifications only for actions that succeeded
   return json_(out);
@@ -187,7 +241,7 @@ function hash_(s) {
 function failKey_(id) { return 'fail_' + hash_(String(id).toLowerCase()).slice(0, 24); }
 
 /** Checks the login pass sent with every request. */
-function checkUser_(auth) {
+function checkUser_(auth, noPerson) {
   var token = String(auth && auth.token || '');
   var bad = new Error('Your login has expired. Please log in again.');
   if (token.length < 30) throw bad;
@@ -198,9 +252,43 @@ function checkUser_(auth) {
   if (Date.now() > rec.exp) { props.deleteProperty(key); throw bad; }
   var u = users_().filter(function (x) { return x.id.toLowerCase() === String(rec.uid).toLowerCase(); })[0];
   if (!u || !u.active || hash_(u.pass) !== rec.ph) { props.deleteProperty(key); throw bad; }
+  // Staff accounts are shared: the person using it types their name, and it goes on every record.
+  if (!u.admin && !u.manager) {
+    var person = cleanPerson_(auth && auth.person);
+    if (!person && !noPerson) throw new Error('Enter your name first.');
+    if (person) { u.person = person; u.account = u.name; u.name = u.name + ' (' + person + ')'; }
+  }
   ACTOR_ = u;
   return u;
 }
+function cleanPerson_(s) { return String(s || '').replace(/[\u0000-\u001f<>]/g, '').replace(/\s+/g, ' ').trim().slice(0, 30); }
+
+/** Names typed on a shared Staff account, newest first (the dropdown at login). */
+function staffNames_(uid) {
+  try { return JSON.parse(PropertiesService.getScriptProperties().getProperty('names_' + String(uid).toLowerCase()) || '[]'); } catch (e) { return []; }
+}
+function api_staffNames(auth) {
+  var u = checkUser_(auth, true);
+  return { names: (!u.admin && !u.manager) ? staffNames_(u.id) : [] };
+}
+/** A person starts using a shared Staff account: remember the name, record and report the login. */
+function api_setPerson(auth, person, device) {
+  var u = checkUser_(auth, true);
+  person = cleanPerson_(person);
+  if (!person) throw new Error('Enter your name.');
+  if (u.admin || u.manager) return { name: u.name };
+  var list = staffNames_(u.id).filter(function (n) { return n.toLowerCase() !== person.toLowerCase(); });
+  list.unshift(person);
+  PropertiesService.getScriptProperties().setProperty('names_' + u.id.toLowerCase(), JSON.stringify(list.slice(0, 40)));
+  var acct = u.account || u.name; u.name = acct + ' (' + person + ')';
+  sheetOrCreate_(SHEET_LOGINS, LOGIN_HEAD).appendRow([new Date(), u.id, u.name, u.shop, String(device || '').slice(0, 200), 'NAME: ' + person]);
+  // alert the owner when a (different) person starts using the account today; reopening the app needs no new alert
+  var pk = 'lastp_' + u.id.toLowerCase(), pv = ymd_(new Date()) + '|' + person.toLowerCase(), props = PropertiesService.getScriptProperties();
+  if (props.getProperty(pk) !== pv) { props.setProperty(pk, pv); loginAlert_(u, u.id, 'OK', device); }
+  u.name = acct;
+  return { name: acct + ' (' + person + ')' };
+}
+
 function checkAdmin_(auth) {
   var u = checkUser_(auth);
   if (!u.admin) throw new Error('Only the owner (Admin) can do this.');
@@ -311,7 +399,8 @@ function cleanLines_(lines) {
   return (lines || []).map(function (l) {
     return { sku: l.sku || '', model: l.model, colour: l.colour, size: l.size, upc: l.upc, desc: l.desc, qty: Math.round(Number(l.qty) || 0),
       rcpt: String(l.rcpt || '').trim(), cost: Number(l.cost) > 0 ? Math.round(Number(l.cost) * 100) / 100 : 0,
-      brand: String(l.brand || '').slice(0, 40) };
+      brand: String(l.brand || '').slice(0, 40),
+      from: String(l.from || '').trim(), fromQty: Math.max(0, Math.round(Number(l.fromQty) || 0)) };
   }).filter(function (l) { return l.qty > 0 && (l.sku || l.model || l.upc); });
 }
 
@@ -492,7 +581,7 @@ function api_tgUnlink(auth) {
  * in appsscript.json (see SETUP.md). Only ever takes Code.gs from this fixed address; the other project
  * files (Index.html, appsscript.json) are kept as they are. If anything fails, the running version stays.
  */
-var SERVER_VERSION = '2026-12-12a';
+var SERVER_VERSION = '2026-12-17a';
 var UPDATE_SOURCE = 'https://raw.githubusercontent.com/adrianpdk1999-byte/iwg-stock/main/Code.gs';
 function verOf_(code) { var m = String(code).match(/var SERVER_VERSION = '([^']+)'/); return m ? m[1] : ''; }
 function scriptApi_(method, path, body) {
@@ -569,11 +658,13 @@ function getData_() {
       link: String(r[C.LINK] || ''), cost: costCode(r[C.COST]), rsp: rsp(r[C.COST]), qty: q, transit: transit[sku] || {} };
   });
   // open transfers + the most recent closed ones
-  var open = trs.filter(function (t) { return t.status === 'PENDING' || t.status === 'IN TRANSIT'; });
-  var closed = trs.filter(function (t) { return t.status !== 'PENDING' && t.status !== 'IN TRANSIT'; }).slice(-60);
+  var isOpen = function (t) { return t.status === 'PENDING' || t.status === 'IN TRANSIT' || t.status === 'TO CONFIRM'; };
+  var open = trs.filter(isOpen);
+  var closed = trs.filter(function (t) { return !isOpen(t); }).slice(-60);
   var reqs = requests_(), ropen = reqs.filter(function (r) { return r.status === 'PENDING'; });
   var rclosed = reqs.filter(function (r) { return r.status !== 'PENDING'; }).slice(-80);
-  return { shops: shops, items: items, transfers: open.concat(closed), requests: ropen.concat(rclosed), at: new Date().toISOString() };
+  // open transfers also include sale-linked ones waiting for the sending shop
+  return { shops: shops, items: items, transfers: open.concat(closed), requests: ropen.concat(rclosed), takeDue: takeDue_(st), at: new Date().toISOString() };
 }
 
 function transfers_() {
@@ -624,8 +715,9 @@ function api_login(id, pass, device) {
   var token = Utilities.getUuid().replace(/-/g, '') + Utilities.getUuid().replace(/-/g, '');
   props.setProperty('tok_' + hash_(token), JSON.stringify({ uid: u.id, exp: now + PASS_DAYS * 86400000, ph: hash_(u.pass) }));
   logins.appendRow([new Date(), u.id, u.name, u.shop, device, 'OK']);
-  loginAlert_(u, u.id, 'OK', device);
+  if (u.admin || u.manager) loginAlert_(u, u.id, 'OK', device);   // shared Staff accounts: alert once the name is typed
   var info = userInfo_(u);
+  if (!u.admin && !u.manager) info.names = staffNames_(u.id);
   info.token = token;
   return info;
 }
@@ -636,7 +728,7 @@ function api_logout(auth) {
   if (token) PropertiesService.getScriptProperties().deleteProperty('tok_' + hash_(token));
   return true;
 }
-function userInfo_(u) { return { id: u.id, name: u.name, shop: u.shop, role: u.admin ? 'Admin' : u.manager ? 'Manager' : 'Staff', adjust: u.adjust, shops: allowedShops_(u), pushId: pushId_(u.id) }; }
+function userInfo_(u) { return { id: u.id, name: u.account || u.name, shop: u.shop, role: u.admin ? 'Admin' : u.manager ? 'Manager' : 'Staff', adjust: u.adjust, shops: allowedShops_(u), pushId: pushId_(u.id) }; }
 function needManager_(u, what) {
   if (!u.admin && !u.manager) throw new Error('Only a Manager or the owner can ' + what + '. Ask your manager.');
 }
@@ -655,16 +747,64 @@ function api_recordSales(auth, lines, note, shop) {
   var u = checkUser_(auth), code = shopFor_(u, shop);
   lines = cleanLines_(lines);
   if (lines.some(function (l) { return !l.rcpt; })) throw new Error('Receipt number is required for every frame sold.');
+  lines.forEach(function (l) { if (l.from && l.fromQty) shopFor_({ admin: true }, l.from); });
   if (!u.admin && !u.manager) return createRequest_(u, code, 'SOLD', lines, note || '');
-  return withLock_(function () {
-    var st = loadStock_(), t = new Date(), out = [];
+  var res = withLock_(function () {
+    var st = loadStock_(), t = new Date(), out = [], xf = saleXfers_();
     lines.forEach(function (l) {
       var i = resolve_(st, l); if (i < 0) return;
+      xf.add(st, out, t, code, i, l.from, l.fromQty, l.rcpt, u.name, u.name);
       out.push([t, code, 'SOLD', st.rows[i][C.SKU], -l.qty, addQty_(st, i, code, -l.qty), l.rcpt, u.name, note || '']);
     });
-    saveStock_(st); log_(out);
-    return { saved: out.length };
+    saveStock_(st); log_(out); xf.save();
+    return { saved: lines.length, transfers: xf.ids() };
   });
+  return res;
+}
+
+/**
+ * Sale-linked transfers: the selling shop sold a frame another shop had. On saving (or approving) the sale the frame
+ * moves from that shop to the seller at once (shops share one building) and the sending shop only confirms it was sent.
+ */
+function saleXfers_() {
+  var rows = [], ids = {};
+  return {
+    add: function (st, out, t, to, i, from, q, rcpt, who, approver) {
+      q = Math.round(Number(q) || 0);
+      if (!from || !(q > 0) || from === to) return;
+      if (st.col[from] == null) throw new Error('Unknown shop ' + from);
+      var id = ids[from] || (ids[from] = newId_('TR')), sku = st.rows[i][C.SKU];
+      out.push([t, from, 'TRANSFER OUT', sku, -q, addQty_(st, i, from, -q), id, who, 'to ' + to + ' (sold there, receipt ' + rcpt + ')']);
+      out.push([t, to, 'TRANSFER IN', sku, q, addQty_(st, i, to, q), id, who, 'from ' + from + ' (for sale, receipt ' + rcpt + ')']);
+      rows.push([id, t, from, to, sku, q, 'TO CONFIRM', who, 'Sold at ' + to + ' · receipt ' + rcpt, approver, t, '', '']);
+    },
+    save: function () {
+      if (!rows.length) return;
+      var sh = sheetOrCreate_(SHEET_TRANSFERS, TR_HEAD);
+      sh.getRange(sh.getLastRow() + 1, 1, rows.length, TR_HEAD.length).setValues(rows);
+      // the sending shop sees a banner in the app (no phone message)
+    },
+    ids: function () { return Object.keys(ids).map(function (k) { return ids[k]; }); }
+  };
+}
+
+/** The sending shop confirms the frame for a sale-linked transfer was sent (or says it was not, which alerts the owner). */
+function api_confirmSent(auth, id, ok, reason) {
+  var u = checkUser_(auth), info = null;
+  if (!ok) reason = reasonNeeded_(reason, 'saying it was not sent');
+  var res = withLock_(function () {
+    editTransfer_(id, 'TO CONFIRM', function (r) {
+      if (!u.admin && allowedShops_(u).indexOf(String(r[T.FROM])) < 0) throw new Error('Only ' + r[T.FROM] + ' can confirm this transfer.');
+      r[T.STATUS] = ok ? 'CONFIRMED' : 'DISPUTED'; r[T.RCVBY] = u.name; r[T.RCVAT] = new Date();
+      if (!ok) r[T.NOTE] = (r[T.NOTE] ? r[T.NOTE] + ' · ' : '') + 'Not sent by us: ' + reason;
+      info = info || { from: String(r[T.FROM]), to: String(r[T.TO]), skus: [] };
+      info.skus.push(String(r[T.SKU]));
+    });
+    return { id: id, status: ok ? 'CONFIRMED' : 'DISPUTED' };
+  });
+  if (info && !ok) queuePush_(users_().filter(function (x) { return x.active && x.admin; }), '⚠️ Transfer disputed · ' + info.from,
+    id + ': ' + info.to + ' sold ' + info.skus.join(', ') + ' as from ' + info.from + '.\n' + u.name + ' says it was not sent: ' + reason, true);
+  return res;
 }
 
 /** New stock arriving at a shop (from a supplier DO or invoice). inv = {no, date, supplier, force} when read from an invoice. */
@@ -780,10 +920,11 @@ function api_decideTransfer(auth, id, approve, reason) {
       if (i == null) throw new Error('SKU not found: ' + r[T.SKU]);
       var q = Number(r[T.QTY]) || 0;
       out.push([t, r[T.FROM], 'TRANSFER OUT', r[T.SKU], -q, addQty_(st, i, String(r[T.FROM]), -q), id, u.name, 'to ' + r[T.TO] + ' (approved)']);
-      r[T.STATUS] = 'IN TRANSIT'; r[T.APPBY] = u.name; r[T.APPAT] = t;
+      out.push([t, r[T.TO], 'TRANSFER IN', r[T.SKU], q, addQty_(st, i, String(r[T.TO]), q), id, u.name, 'from ' + r[T.FROM] + ' (approved)']);
+      r[T.STATUS] = 'RECEIVED'; r[T.APPBY] = u.name; r[T.APPAT] = t; r[T.RCVBY] = u.name; r[T.RCVAT] = t;
     });
     saveStock_(st); log_(out);
-    return { id: id, status: 'IN TRANSIT' };
+    return { id: id, status: 'RECEIVED' };
   });
 }
 
@@ -857,6 +998,53 @@ function api_ocr(auth, files, shop) {
     finally { DriveApp.getFileById(doc.id).setTrashed(true); }
   });
   return { text: text.join('\n') };
+}
+
+/**
+ * Owner report: sales that left the selling shop below zero while another shop had that frame.
+ * Rebuilt from the Log balances. A fix creates a sale-linked transfer (stock moves now; sending shop confirms).
+ */
+function api_saleGaps(auth, since) {
+  checkAdmin_(auth);
+  var from = since ? new Date(since + 'T00:00:00') : null, bal = {}, out = [];
+  var fixed = {};
+  transfers_().forEach(function (t) { var m = t.note.match(/fix:(\S+)/); if (m) fixed[m[1]] = t.id + ' (' + t.status.toLowerCase() + ')'; });
+  logRows_().forEach(function (r) {
+    var b = bal[r.sku] || (bal[r.sku] = {});
+    if (r.type === 'SOLD' && r.bal !== '' && r.bal < 0 && (!from || r.t >= from)) {
+      var before = r.bal - r.qty, short = Math.min(-r.qty, -r.bal), others = [];   // r.qty is negative
+      Object.keys(b).forEach(function (sh) { if (sh !== r.shop && b[sh] > 0) others.push({ shop: sh, qty: b[sh] }); });
+      if (others.length) {
+        var key = r.t.getTime() + '_' + r.shop + '_' + r.sku.replace(/\s+/g, '_');
+        out.push({ key: key, time: r.time, shop: r.shop, sku: r.sku, sold: -r.qty, before: before, after: r.bal, short: short,
+          rcpt: r.ref, staff: r.staff, others: others, fixed: fixed[key] || '' });
+      }
+    }
+    if (r.bal !== '') b[r.shop] = r.bal;
+  });
+  var st = loadStock_();
+  out.forEach(function (g) {
+    var i = st.bySku[g.sku]; g.now = {};
+    if (i != null) Object.keys(st.col).forEach(function (sh) { g.now[sh] = Number(st.rows[i][st.col[sh]]) || 0; });
+  });
+  return { gaps: out.reverse().slice(0, 300) };
+}
+function api_fixSaleGap(auth, key, sku, to, from, qty, rcpt) {
+  var u = checkAdmin_(auth);
+  qty = Math.round(Number(qty) || 0);
+  if (!(qty > 0)) throw new Error('Quantity must be at least 1.');
+  if (!from || from === to) throw new Error('Choose the shop the frame came from.');
+  var dup = transfers_().filter(function (t) { return t.note.indexOf('fix:' + key) >= 0; })[0];
+  if (dup) throw new Error('Already fixed by ' + dup.id + '.');
+  return withLock_(function () {
+    var st = loadStock_(), t = new Date(), out = [], xf = saleXfers_(), i = st.bySku[sku];
+    if (i == null) throw new Error('SKU not found: ' + sku);
+    xf.add(st, out, t, to, i, from, qty, rcpt || '-', u.name, u.name);
+    saveStock_(st); log_(out); xf.save();
+    var sh = sheet_(SHEET_TRANSFERS), v = rows_(sh, TR_HEAD.length), id = xf.ids()[0];
+    v.forEach(function (r, k) { if (String(r[T.ID]) === id) sh.getRange(k + 2, T.NOTE + 1).setValue(String(r[T.NOTE]) + ' · fix:' + key); });
+    return { id: id };
+  });
 }
 
 /** Saves a product photo to Drive and links it to the SKU. */
@@ -985,7 +1173,7 @@ function createRequest_(u, shop, type, lines, reason) {
       if (i < 0 && type !== 'STOCK IN' && type !== 'SOLD') throw new Error('Not in the stock list: ' + key);
       rows.push([id, t, shop, type, key, Number(l.qty) || 0, reason || '', 'PENDING', u.name, '', '',
         JSON.stringify({ uid: u.id, model: l.model || '', colour: l.colour || '', size: l.size || '', upc: l.upc || '', desc: l.desc || '', rcpt: l.rcpt || '',
-          cost: l.cost || 0, brand: l.brand || '' })]);
+          cost: l.cost || 0, brand: l.brand || '', from: l.from || '', fromQty: l.fromQty || 0 })]);
     });
     if (!rows.length) throw new Error('Add at least one frame.');
     var sh = sheetOrCreate_(SHEET_REQ, REQ_HEAD);
@@ -1004,6 +1192,7 @@ function requests_() {
       var d = {}; try { d = JSON.parse(r[R.DET] || '{}'); } catch (e) {}
       return { id: String(r[R.ID]), requested: fmt_(r[R.REQ]), shop: String(r[R.SHOP]), type: String(r[R.TYPE]), sku: String(r[R.SKU]),
         qty: Number(r[R.QTY]) || 0, reason: String(r[R.REASON] || ''), status: String(r[R.STATUS]), by: String(r[R.BY]), uid: d.uid || '', rcpt: d.rcpt || '',
+        from: d.from || '', fromQty: Number(d.fromQty) || 0,
         decidedBy: String(r[R.DECBY] || ''), decidedAt: fmt_(r[R.DECAT]) };
     });
 }
@@ -1045,7 +1234,7 @@ function api_decideRequest(auth, id, approve, reason) {
       takeAfterRequest_(id, 'OPEN', 'Rejected by ' + u.name + ': ' + reason + ' · recount the differences and send again');
       return { id: id, status: 'REJECTED' };
     }
-    var st = loadStock_(), out = [];
+    var st = loadStock_(), out = [], xf = saleXfers_();
     editRequest_(id, function (r) {
       var d = {}; try { d = JSON.parse(r[R.DET] || '{}'); } catch (e) {}
       var shop = String(r[R.SHOP]), type = String(r[R.TYPE]), q = Number(r[R.QTY]) || 0;
@@ -1054,7 +1243,10 @@ function api_decideRequest(auth, id, approve, reason) {
       if (i < 0) throw new Error('SKU not found: ' + r[R.SKU]);
       var who = String(r[R.BY]), note = String(r[R.REASON] || '') + ' · approved by ' + u.name;
       if (type === 'STOCK IN') { out.push([t, shop, 'RECEIVE', st.rows[i][C.SKU], q, addQty_(st, i, shop, q), id, who, note]); raiseCost_(st, i, d.cost); }
-      else if (type === 'SOLD') out.push([t, shop, 'SOLD', st.rows[i][C.SKU], -q, addQty_(st, i, shop, -q), d.rcpt || id, who, note]);
+      else if (type === 'SOLD') {
+        xf.add(st, out, t, shop, i, d.from, d.fromQty, d.rcpt || id, who, u.name);
+        out.push([t, shop, 'SOLD', st.rows[i][C.SKU], -q, addQty_(st, i, shop, -q), d.rcpt || id, who, note]);
+      }
       else if (type === 'STOCK OUT') out.push([t, shop, 'STOCK OUT', st.rows[i][C.SKU], -q, addQty_(st, i, shop, -q), id, who, note]);
       else if (type === 'STOCK TAKE') {
         if (q) out.push([t, shop, 'ADJUST', st.rows[i][C.SKU], q, addQty_(st, i, shop, q), id, who, note]);
@@ -1065,7 +1257,7 @@ function api_decideRequest(auth, id, approve, reason) {
       }
       r[R.STATUS] = 'APPROVED'; r[R.DECBY] = u.name; r[R.DECAT] = t;
     });
-    saveStock_(st); log_(out);
+    saveStock_(st); log_(out); xf.save();
     takeAfterRequest_(id, 'DONE', null, u.name);
     return { id: id, status: 'APPROVED', moved: out.length };
   });

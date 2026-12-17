@@ -103,6 +103,11 @@ a.btn{text-decoration:none}
 .newfields{display:grid;grid-template-columns:1.3fr 1fr .7fr;gap:6px;margin-top:6px}
 .newfields input{padding:7px 8px;font-size:14px}
 .newfields .upc{grid-column:1/-1}
+.xfs{margin-top:8px;padding:8px 10px;border-radius:8px;background:var(--warn-bg);color:var(--ink);font-size:14px}
+.xfs select{margin-top:6px;padding:7px 8px;font-size:14px}
+.banner{padding:10px 12px;border-radius:10px;margin:0 0 10px;background:var(--warn-bg);border:1px solid var(--warn);font-size:14px}
+.banner.bad{background:var(--bad-bg);border-color:var(--bad)}
+.banner .row{margin-top:8px}
 .invf{display:flex;flex-wrap:wrap;gap:6px 10px;align-items:flex-end;margin-top:6px;font-size:13px}
 .invf label{display:flex;flex-direction:column;margin:0;font-size:12px;color:var(--muted)}
 .invf input{width:84px;padding:6px 8px;font-size:14px}
@@ -189,7 +194,7 @@ b.neg{color:var(--bad)}
 
 <script>
 /* Watchdog: a separate script, so it still runs if the main script fails. Shows the error on screen. */
-window.SF_VERSION = '2026-12-12a';
+window.SF_VERSION = '2026-12-17a';
 window.SF_ERRORS = [];
 window.addEventListener('error', function (e) {
   window.SF_ERRORS.push((e.message || 'Error') + (e.lineno ? ' (line ' + e.lineno + ')' : ''));
@@ -385,6 +390,7 @@ async function call(fn, ...args){
   try { j = await r.json(); } catch(e){ throw new Error('Unexpected reply from the server (' + r.status + ').'); }
   if (!j.ok){
     // expired / revoked login pass: back to the login screen (not for the login call itself)
+    if (/Enter your name first/.test(j.error||'') && S.auth){ S.auth.person = ''; S.needName = true; setTimeout(render, 0); }
     if (fn !== 'api_login' && /log in again/i.test(j.error||'') && S.auth){ S.auth = null; S.data = null; S.notif = null; store.set('sf_auth2', null); S.msg = {login:{t:'err', s:j.error}}; setTimeout(render, 0); }
     throw new Error(j.error || 'Server error');
   }
@@ -400,13 +406,18 @@ const S = {
   ref: '', toShop: '', note: '', ocrText: '', msg: {}, busy: false, imp: null, inv: store.get('sf_inv', null)
 };
 const saveInv = () => store.set('sf_inv', S.inv);
+S.ex.coming = false;   // no "in transit" any more: shops are in one building
 const saveEx = () => store.set('sf_ex', {shops:S.ex.shops, brand:S.ex.brand, only:S.ex.only, cost:S.ex.cost, rsp:S.ex.rsp, total:S.ex.total, type:S.ex.type, coming:S.ex.coming});
 const saveLines = k => store.set('sf_' + k, S.lines[k]);
+/** The phone keeps the login pass; a shared Staff account's person name lasts only while the website is open. */
+const saveAuth = () => store.set('sf_auth2', S.auth ? Object.assign({}, S.auth, {person: undefined, names: undefined}) : null);
+const sess = {get(k){ try { return sessionStorage.getItem(k) || ''; } catch(e){ return ''; } }, set(k, v){ try { sessionStorage.setItem(k, v); } catch(e){} }};
+if (S.auth) S.auth.person = sess.get('sf_person');
 
 async function loadData(){
   const d = await call('api_getData', S.auth);
   S.data = d; S.bySku = {}; S.byUpc = {};
-  Object.assign(S.auth, d.user); store.set('sf_auth2', S.auth);
+  Object.assign(S.auth, d.user); saveAuth();
   if (isStaff()) d.items.forEach(it => { it.cost = ''; });   // Staff never see cost codes (the updated server also stops sending them)
   { const ok = myShopCodes(); if (!ok.includes(S.shop)) S.shop = ok.includes(d.user.shop) ? d.user.shop : (ok[0] || d.user.shop || (d.shops[0]||{}).code); }
   store.set('sf_shop', S.shop);
@@ -433,7 +444,7 @@ const sendWord = () => isAdmin() ? '' : 'Send for approval: ';
 /** Manager requests grouped by ID: {id, shop, type, status, requested, by, uid, reason, decidedBy, lines:[{sku,qty}]} */
 function requestGroups(){
   const g = {};
-  (S.data.requests||[]).forEach(r => { const x = g[r.id] || (g[r.id] = Object.assign({}, r, {lines:[]})); x.lines.push({sku:r.sku, qty:r.qty, rcpt:r.rcpt||''}); });
+  (S.data.requests||[]).forEach(r => { const x = g[r.id] || (g[r.id] = Object.assign({}, r, {lines:[]})); x.lines.push({sku:r.sku, qty:r.qty, rcpt:r.rcpt||'', from:r.from||'', fromQty:r.fromQty||0}); });
   return Object.values(g).sort((a,b) => b.id.localeCompare(a.id));
 }
 function reqCard(g, buttons){
@@ -443,7 +454,7 @@ function reqCard(g, buttons){
       ${g.reason ? `<div class="muted">Reason: ${esc(g.reason)}</div>` : ''}</div>
       <span class="tag ${g.status==='APPROVED'?'ok':g.status==='PENDING'?'new':'bad'}">${esc(g.status)}</span></div>
     ${g.lines.map(l => { const it = S.bySku[l.sku], now = it ? (it.qty[g.shop]||0) : 0;
-      return `<div class="line"><div><div class="sku">${dotSku(l.sku)}${it ? '' : ' <span class="tag new">NEW</span>'}</div>${l.rcpt ? `<div class="muted">Receipt ${esc(l.rcpt)}</div>` : ''}</div>
+      return `<div class="line"><div><div class="sku">${dotSku(l.sku)}${it ? '' : ' <span class="tag new">NEW</span>'}</div>${l.rcpt ? `<div class="muted">Receipt ${esc(l.rcpt)}</div>` : ''}${l.from && l.fromQty ? `<div class="muted">+ transfer ${l.fromQty} from ${esc(shortName(l.from))} (with this sale)</div>` : ''}</div>
         <div>${g.type==='STOCK TAKE' ? `<b>${l.qty>0?'+':'−'}${Math.abs(l.qty)}</b>${g.status==='PENDING' ? ` <span class="muted">(${now} → ${now + l.qty})</span>` : ''}` : g.type==='ADJUST' ? `${now} → <b>${l.qty}</b>` : (g.type==='STOCK OUT' || g.type==='SOLD' ? '−' : '+') + l.qty}${g.status==='PENDING' && g.type!=='ADJUST' && g.type!=='STOCK TAKE' ? ` <span class="muted">(has ${now})</span>` : ''}</div></div>`; }).join('')}
     ${g.decidedBy ? `<div class="muted">${g.status==='CANCELLED'?'Cancelled':g.status==='REJECTED'?'Rejected':'Approved'} by ${esc(g.decidedBy)} · ${esc(g.decidedAt)}</div>` : ''}
     ${buttons ? `<p class="row" style="margin:10px 0 0">${buttons}</p>` : ''}</div>`;
@@ -469,7 +480,7 @@ function transferGroups(){
   return Object.values(g).sort((a,b) => b.id.localeCompare(a.id));
 }
 function xferTodo(){
-  return transferGroups().filter(g => (isAdmin() && g.status==='PENDING') || (g.status==='IN TRANSIT' && g.to===S.shop)).length;
+  return transferGroups().filter(g => (isAdmin() && g.status==='PENDING') || (g.status==='IN TRANSIT' && g.to===S.shop)).length + toConfirm().length;
 }
 
 function search(q, limit){
@@ -518,7 +529,8 @@ function msg(k){ const m = S.msg[k]; return m ? `<div class="msg ${m.t}">${esc(m
 
 function render(){
   const app = $('#app');
-  $('#who').innerHTML = S.auth && S.data ? `${esc(S.auth.name)}${isAdmin()?' (Admin)':isMgr()?' (Manager)':''}<br><span>${esc(shopName(S.shop))}</span>` : '';
+  $('#who').innerHTML = S.auth && S.data ? `${esc(S.auth.name)}${isAdmin()?' (Admin)':isMgr()?' (Manager)':S.auth.person?' · ' + esc(S.auth.person):''}<br><span>${esc(shopName(S.shop))}</span>` : '';
+  if (S.auth && S.needName){ $('#nav').hidden = true; $('#bell').hidden = true; app.innerHTML = nameView(); return; }
   if (!S.auth || !S.data){ $('#nav').hidden = true; $('#bell').hidden = true; app.innerHTML = loginView(); return; }
   $('#nav').hidden = false;
   if (S.tab==='recv' && !canStock()) S.tab = 'find';
@@ -528,8 +540,54 @@ function render(){
   if (isAdmin() || isMgr()){ const n = S.notif ? S.notif.unread + S.notif.pending : 0; bell.innerHTML = '🔔' + (n ? `<i class="badge">${n > 99 ? '99+' : n}</i>` : ''); }
   const todo = xferTodo(), xb = document.querySelector('nav [data-tab=xfer]');
   xb.innerHTML = `<span>🔁</span>Transfer${todo ? `<i class="badge">${todo}</i>` : ''}`;
-  app.innerHTML = ({find:findView, sold:soldView, recv:recvView, xfer:xferView, report:reportView, more:moreView})[S.tab]();
+  app.innerHTML = banners() + ({find:findView, sold:soldView, recv:recvView, xfer:xferView, report:reportView, more:moreView})[S.tab]();
   if (S.tab==='find') renderResults();
+}
+
+/** Shared Staff account: who is using it now. Names typed before come back in the list. */
+function nameView(){
+  const names = S.names || [], isNew = !names.length || S.pSel==='__new';
+  return `<div class="card"><h2>Who is using this account?</h2>
+    <p class="muted">${esc(S.auth.name)} is a shared account. Your name is saved with every sale and record you make.</p>
+    ${names.length ? `<label>Your name</label><select id="pSel"><option value="">Choose your name…</option>
+      ${names.map(n => `<option ${S.pSel===n?'selected':''}>${esc(n)}</option>`).join('')}<option value="__new" ${S.pSel==='__new'?'selected':''}>+ New name (not in the list)</option></select>` : ''}
+    ${isNew ? `<label>${names.length ? 'Type your name' : 'Your name'}</label><input id="pNew" maxlength="30" autocomplete="off" placeholder="e.g. Aina">` : ''}
+    ${msg('name')}
+    <p><button class="btn wide" data-act="setName">Continue</button></p>
+    <p><button class="btn alt small" data-act="logout">Log out</button></p></div>`;
+}
+async function loadNames(){ try { const r = await call('api_staffNames', S.auth); S.names = r.names || []; if (S.needName) render(); } catch(e){} }
+
+/** Sale-linked transfers this user's shops must confirm were sent. */
+function toConfirm(){
+  if (isAdmin()) return [];
+  const mine = myShopCodes();
+  return transferGroups().filter(g => g.status==='TO CONFIRM' && mine.includes(g.from));
+}
+function banners(){
+  let out = toConfirm().map(g => `<div class="banner"><b>${esc(shortName(g.to))} sold your ${g.lines.map(l => esc(l.sku) + (l.qty > 1 ? ' × ' + l.qty : '')).join(', ')}</b>
+      <div class="muted">${esc(g.note)} · ${esc(g.requested)} · by ${esc(g.by)}. It is already moved from ${esc(shortName(g.from))} to ${esc(shortName(g.to))}.</div>
+      <div class="row"><button class="btn small" data-act="sentOk" data-id="${esc(g.id)}">Confirm sent</button><button class="btn alt small" data-act="sentNo" data-id="${esc(g.id)}">Not from us</button></div></div>`).join('');
+  const D = S.data && S.data.takeDue;
+  if (D && !isAdmin()){
+    myShopCodes().forEach(code => {
+      const x = D.shops.find(s => s.shop===code);
+      if (!x || x.done || !(D.remind || x.overdue)) return;
+      out += `<div class="banner ${x.overdue ? 'bad' : ''}"><b>${x.overdue ? '🔴 Stock take OVERDUE' : '📋 Stock take due'} · ${esc(x.name)}</b>
+        <div>${x.overdue ? `The monthly stock take was not submitted in time. Please finish it now.` : `Submit this month's stock take by ${esc(D.due)} (end of day).`}
+        ${x.open ? `In progress: ${x.pct}% checked.` : 'Not started yet.'}</div>
+        <div class="row"><button class="btn small" data-act="goTake" data-shop="${esc(code)}">Open stock take</button></div></div>`;
+    });
+  }
+  return out;
+}
+/** Admin home: every shop's stock take this month. */
+function takeCard(){
+  const D = S.data && S.data.takeDue;
+  if (!D || !isAdmin() || !(D.day >= 20 || D.remind || D.shops.some(s => s.overdue))) return '';
+  return `<div class="card"><b>Stock take · ${esc(D.month)}</b> <span class="muted">due ${esc(D.due)}</span>
+    ${D.shops.map(s => `<div class="row" style="justify-content:space-between;margin-top:6px"><span>${esc(s.name)}</span>
+      <span class="tag ${s.done ? 'ok' : s.overdue ? 'bad' : 'new'}">${s.done ? '✓ submitted' : (s.overdue ? 'OVERDUE · ' : '') + (s.open ? 'in progress ' + s.pct + '%' : 'not started')}</span></div>`).join('')}</div>`;
 }
 
 function loginView(){
@@ -541,7 +599,7 @@ function loginView(){
 }
 
 function findView(){
-  return `<input id="q" type="search" placeholder="e.g. 2140 901, or scan UPC" value="${esc(S.q)}" autocomplete="off">
+  return `${takeCard()}<input id="q" type="search" placeholder="e.g. 2140 901, or scan UPC" value="${esc(S.q)}" autocomplete="off">
     <div class="row" style="margin-top:8px;justify-content:space-between">
       <div><label class="row" style="margin:0;color:var(--ink);font-size:14px"><input type="checkbox" id="only" ${S.onlyStock?'checked':''} ${S.onlyNeg?'disabled':''} style="width:auto"> Hide sold-out frames</label>
       <label class="row" style="margin:4px 0 0;color:var(--bad);font-size:14px;font-weight:600"><input type="checkbox" id="onlyNeg" ${S.onlyNeg?'checked':''} style="width:auto"> Negative stock only</label></div>
@@ -575,9 +633,34 @@ function pagerHtml(pages){
   return `<div class="pager">${out}<button data-act="pg" data-p="${p+1}" ${p===pages?'disabled':''} aria-label="Next page">›</button></div>`;
 }
 
+/**
+ * Sold today: which lines sell more than this shop has, and which shops have that frame.
+ * {need, others:[{code, qty}], fromQty} per line; earlier lines of the same frame use up the shop's stock first.
+ */
+function soldNeeds(){
+  const used = {}, me = S.shop;
+  return S.lines.sold.map(l => {
+    const it = l.sku && S.bySku[l.sku];
+    if (!it) return {need:0, others:[]};
+    const have = Math.max(0, (it.qty[me]||0) - (used[it.sku]||0));
+    used[it.sku] = (used[it.sku]||0) + (+l.qty||0);
+    const need = Math.max(0, (+l.qty||0) - have);
+    const others = need ? S.data.shops.filter(s => s.code!==me && (it.qty[s.code]||0) > 0).map(s => ({code:s.code, qty:it.qty[s.code]})) : [];
+    const src = others.find(o => o.code===l.from);
+    return {need, others, fromQty: src ? Math.min(need, src.qty) : 0};
+  });
+}
+function xferPick(l, i, n){
+  if (!n.need || !n.others.length) return '';
+  return `<div class="xfs"><b>${esc(shortName(S.shop))} has ${n.need === +l.qty ? 'none' : 'only ' + ((+l.qty) - n.need)} of this.</b> Did it come from another shop?
+    <select data-f="from" data-i="${i}" data-k="sold"><option value="">No, no transfer</option>
+      ${n.others.map(o => `<option value="${esc(o.code)}" ${l.from===o.code?'selected':''}>Yes, from ${esc(shortName(o.code))} (has ${o.qty})</option>`).join('')}</select>
+    ${n.fromQty ? `<div class="muted">Transfer ${n.fromQty} from ${esc(shortName(l.from))} is saved with this sale. ${esc(shortName(l.from))} only confirms it was sent.</div>` : ''}</div>`;
+}
+
 /* line editor shared by Sold / Receive / Transfer */
 function lineEditor(k, allowNew){
-  const L = S.lines[k], me = S.shop;
+  const L = S.lines[k], me = S.shop, needs = k==='sold' ? soldNeeds() : [];
   const rows = L.map((l, i) => {
     const it = l.sku && S.bySku[l.sku];
     const have = it ? (it.qty[me]||0) : 0;
@@ -592,7 +675,7 @@ function lineEditor(k, allowNew){
            <input placeholder="Size 50" value="${esc(l.size||'')}" data-f="size" data-i="${i}" data-k="${k}" inputmode="numeric">
            <input class="upc" placeholder="UPC (optional)" value="${esc(l.upc||'')}" data-f="upc" data-i="${i}" data-k="${k}" inputmode="numeric">
          </div>`;
-    const ic = k==='recv' && l.inv ? invFields(l, i, !it) : '';
+    const ic = k==='recv' && l.inv ? invFields(l, i, !it) : k==='sold' ? xferPick(l, i, needs[i]) : '';
     const rc = k==='sold' ? `<div class="rcpt"><input placeholder="Receipt no. (required)" value="${esc(l.rcpt||'')}" data-f="rcpt" data-i="${i}" data-k="${k}" class="${S.rcptCheck && !String(l.rcpt||'').trim() ? 'missing' : ''}" autocomplete="off"></div>` : '';
     return `<div class="line${l.inv && !it && !l.ok ? ' flag' : ''}"><div>${head}${rc}${ic}</div>
       <div class="qty"><button data-act="dec" data-i="${i}" data-k="${k}">−</button>
@@ -684,12 +767,12 @@ function xferCard(g, buttons){
   return `<div class="card"><div class="row" style="justify-content:space-between;align-items:flex-start">
       <div><b>${esc(shopName(g.from))} → ${esc(shopName(g.to))}</b><div class="muted">${esc(g.id)} · ${esc(g.requested)} · by ${esc(g.by)}</div>
       ${g.note ? `<div class="muted">Note: ${esc(g.note)}</div>` : ''}</div>
-      <span class="tag ${g.status==='RECEIVED'?'ok':g.status==='IN TRANSIT'||g.status==='PENDING'?'new':'bad'}">${esc(g.status)}</span></div>
+      <span class="tag ${g.status==='RECEIVED'||g.status==='CONFIRMED'?'ok':g.status==='IN TRANSIT'||g.status==='PENDING'||g.status==='TO CONFIRM'?'new':'bad'}">${esc(g.status==='RECEIVED' ? 'DONE' : g.status==='TO CONFIRM' ? 'SENDER TO CONFIRM' : g.status)}</span></div>
     ${g.lines.map(l => { const it = S.bySku[l.sku];
       return `<div class="line"><div class="sku">${dotSku(l.sku)}${it && it.cost ? ` <span class="code">${esc(it.cost)}</span>` : ''}</div>
         <div>×${l.qty}${g.status==='PENDING' ? ` <span class="muted">(${esc(shopName(g.from))} has ${at(it)})</span>` : ''}</div></div>`; }).join('')}
     ${g.approvedBy ? `<div class="muted">${g.status==='REJECTED'?'Rejected':g.status==='CANCELLED'?'Cancelled':'Approved'} by ${esc(g.approvedBy)}</div>` : ''}
-    ${g.receivedBy ? `<div class="muted">Received by ${esc(g.receivedBy)} · ${esc(g.receivedAt)}</div>` : ''}
+    ${g.receivedBy && g.status!=='RECEIVED' ? `<div class="muted">${g.status==='CONFIRMED' ? 'Sent, confirmed by' : g.status==='DISPUTED' ? 'Not sent, said' : 'Received by'} ${esc(g.receivedBy)} · ${esc(g.receivedAt)}</div>` : ''}
     ${buttons ? `<p class="row" style="margin:10px 0 0">${buttons}</p>` : ''}</div>`;
 }
 function xferView(){
@@ -700,7 +783,8 @@ function xferView(){
   const canReceive = g => g.status==='IN TRANSIT' && canStock() && myShopCodes().includes(g.to);
   const mine = G.filter(g => g.from===me && (g.status==='PENDING' || g.status==='IN TRANSIT') && !approvals.includes(g));
   const otherOpen = isAdmin() ? G.filter(g => g.status==='IN TRANSIT' && g.to!==me && g.from!==me) : [];
-  const recent = G.filter(g => !['PENDING','IN TRANSIT'].includes(g.status) && (isAdmin() || g.from===me || g.to===me)).slice(0, 8);
+  const confirmMine = toConfirm(), confirmOthers = G.filter(g => g.status==='TO CONFIRM' && !confirmMine.includes(g) && (isAdmin() || g.to===me));
+  const recent = G.filter(g => !['PENDING','IN TRANSIT','TO CONFIRM'].includes(g.status) && (isAdmin() || g.from===me || g.to===me)).slice(0, 8);
   const sec = (title, list, btns) => list.length ? `<h2>${title}</h2>` + list.map(g => xferCard(g, btns && btns(g))).join('') : '';
   return `${workSel()}${msg('xferAct')}
     ${sec('Waiting for your approval', approvals, g => `<button class="btn small" data-act="approve" data-id="${esc(g.id)}">Approve</button><button class="btn alt small" data-act="reject" data-id="${esc(g.id)}">Reject</button>`)}
@@ -708,6 +792,8 @@ function xferView(){
     ${sec('Sent from ' + esc(shopName(me)), mine, g => g.status==='PENDING' ? `<button class="btn alt small" data-act="cancelX" data-id="${esc(g.id)}">Cancel request</button>`
       : canReceive(g) ? `<button class="btn small" data-act="received" data-id="${esc(g.id)}">Mark received at ${esc(shortName(g.to))}</button>` : '')}
     ${sec('Other shops in transit', otherOpen, g => `<button class="btn alt small" data-act="received" data-id="${esc(g.id)}">Mark received</button>`)}
+    ${sec('Sold elsewhere: confirm you sent it', confirmMine, g => `<button class="btn small" data-act="sentOk" data-id="${esc(g.id)}">Confirm sent</button><button class="btn alt small" data-act="sentNo" data-id="${esc(g.id)}">Not from us</button>`)}
+    ${sec('Waiting for the sending shop to confirm', confirmOthers)}
     ${canStock() ? `<h2>Request a transfer from ${esc(shopName(me))}</h2>
     <label>Send to</label><select id="toShop"><option value="">Choose shop…</option>
       ${others.map(s => `<option value="${esc(s.code)}" ${S.toShop===s.code?'selected':''}>${esc(s.name)}</option>`).join('')}</select>
@@ -716,13 +802,13 @@ function xferView(){
     <label>Note (optional)</label><input id="note" value="${esc(S.note)}" placeholder="e.g. customer reserved, sent by Grab">
     ${msg('xfer')}
     <p><button class="btn wide" data-act="saveXfer" ${S.busy||!S.lines.xfer.length?'disabled':''}>Send for approval</button></p>
-    <p class="muted">Stock does not move until the owner approves. After approval the frames leave ${esc(shopName(me))} and show as "coming" at the other shop until that shop taps Received.</p>`
-    : `<div class="msg warn">Only a Manager or the owner can request transfers. You can confirm frames arriving at ${esc(shopName(me))} above.</div>`}
+    <p class="muted">Stock does not move until the owner approves. On approval the frames move from ${esc(shopName(me))} to the other shop at once.</p>`
+    : `<div class="msg warn">Only a Manager or the owner can request transfers. When another shop sells your frame, confirm it was sent above.</div>`}
     ${sec('Recent transfers', recent)}`;
 }
 
 function moreView(){
-  return `<h2>${esc(S.auth.name)}</h2>
+  return `<h2>${esc(S.auth.name)}</h2>${isStaff() ? `<p class="row" style="margin:0 0 8px"><span class="muted">Using it now: <b>${esc(S.auth.person||'')}</b></span> <button class="btn alt small" data-act="chgName">Not you? Change name</button></p>` : ''}
     <p class="muted">User ID ${esc(S.auth.id)} · ${esc(S.auth.role)} · ${esc(shopName(S.auth.shop) || 'no home shop')}</p>
     ${myShops().length > 1 ? `<p class="muted">Works for: ${myShops().map(s => esc(s.name)).join(', ')}</p>${workSel()}
       <p class="muted">${isAdmin() ? 'As Admin you can record and approve for any shop.' : 'Choose the shop before recording sales or sending requests.'}</p>` : ''}
@@ -747,12 +833,39 @@ const shopOpts = (sel, list, all) => (all ? `<option value="">${esc(all)}</optio
 function reportView(){
   const nPend = requestGroups().filter(g => g.status==='PENDING' && canDecide(g)).length;
   const tabs = [['take','Stock take'],['export','Export'],['adjust','Adjust'],['activity','Activity']]
-    .concat(isAdmin() ? [['requests', 'Approvals' + (nPend ? ` (${nPend})` : '')], ['import','Import']]
+    .concat(isAdmin() ? [['requests', 'Approvals' + (nPend ? ` (${nPend})` : '')], ['gaps','Sold w/o stock'], ['import','Import']]
       : isMgr() ? [['requests', 'Approvals' + (nPend ? ` (${nPend})` : '')]] : [['requests','My requests']]);
   const seg = `<div class="seg">${tabs.map(([k,l]) => `<button data-act="rep" data-r="${k}" class="${S.rep===k?'on':''}">${l}</button>`).join('')}</div>`;
-  const body = ({take:takeView, export:exportView, adjust:adjustView, activity:activityView, import:importView, requests:requestsView})[S.rep] || exportView;
+  const body = ({take:takeView, export:exportView, adjust:adjustView, activity:activityView, import:importView, requests:requestsView, gaps:gapsView})[S.rep] || exportView;
   return `<h2>Report</h2>${seg}${body()}`;
 }
+/** Owner: past sales that took a shop below 0 while another shop had the frame. Fix = sale-linked transfer now. */
+function gapsView(){
+  const G = S.gaps;
+  if (!G){ if (!S.gapsLoading){ S.gapsLoading = true; setTimeout(loadGaps, 0); } return `<p class="muted"><span class="spin"></span> Checking every sale…</p>${msg('gaps')}`; }
+  const list = G.gaps.filter(g => S.gapsAll || !g.fixed);
+  return `<p class="muted">Sales that took a shop below 0 while another shop had that frame. <b>Fix</b> records the transfer now
+      (stock moves from that shop; it confirms it was sent). Check the shops' stock now before fixing: a stock take may already have corrected it.</p>
+    <div class="row"><label style="margin:0">From</label><input type="date" id="gapFrom" value="${esc(S.gapFrom||'')}" style="width:auto">
+      <button class="btn alt small" data-act="gapLoad">Check</button>
+      <label class="chk" style="margin:0"><input type="checkbox" id="gapAll" ${S.gapsAll?'checked':''}> show fixed</label></div>
+    ${msg('gaps')}
+    <p class="muted">${list.length} sale line(s).</p>
+    ${list.map((g, i) => `<div class="card"><div class="sku">${dotSku(g.sku)}</div>
+      <div class="muted">${esc(g.time)} · ${esc(shortName(g.shop))} sold ${g.sold} · receipt ${esc(g.rcpt||'-')} · ${esc(g.staff)}</div>
+      <div>${esc(shortName(g.shop))} went ${g.before} → <b>${g.after}</b>. Then: ${g.others.map(o => esc(shortName(o.shop)) + ' had ' + o.qty).join(', ')}</div>
+      <div class="muted">Now: ${Object.keys(g.now||{}).map(k => esc(shortName(k)) + ' ' + g.now[k]).join(' · ')}</div>
+      ${g.fixed ? `<div class="tag ok">Fixed: ${esc(g.fixed)}</div>` : `<div class="row" style="margin-top:6px">
+        <select id="gapSrc${i}" style="width:auto">${g.others.map(o => `<option value="${esc(o.shop)}">From ${esc(shortName(o.shop))}</option>`).join('')}</select>
+        <input id="gapQty${i}" value="${g.short}" inputmode="numeric" style="width:60px">
+        <button class="btn small" data-act="gapFix" data-i="${i}">Fix</button></div>`}</div>`).join('')}`;
+}
+async function loadGaps(){
+  try { S.gaps = await call('api_saleGaps', S.auth, S.gapFrom || ''); }
+  catch(err){ S.gaps = {gaps:[]}; S.msg.gaps = {t:'err', s:err.message}; }
+  S.gapsLoading = false; render();
+}
+
 function shopSummary(){
   const rows = (isStaff() ? S.data.shops.filter(s => s.code===S.auth.shop) : S.data.shops).map(s => {
     let models = 0, frames = 0, neg = 0, coming = 0;
@@ -760,9 +873,9 @@ function shopSummary(){
     return {s, models, frames, neg, coming};
   });
   const tot = rows.reduce((a, r) => ({models:a.models, frames:a.frames + r.frames, neg:a.neg + r.neg}), {models:S.data.items.filter(it=>it.total>0).length, frames:0, neg:0});
-  return `<div class="card scroll"><table><tr><th>Shop</th><th>Models</th><th>Frames</th><th>Below 0</th><th>Coming</th></tr>
-    ${rows.map(r => `<tr><td>${esc(r.s.name)}</td><td>${r.models}</td><td><b>${r.frames}</b></td><td>${r.neg ? `<span class="tag bad">${r.neg}</span>` : 0}</td><td>${r.coming||''}</td></tr>`).join('')}
-    <tr><td><b>All shops</b></td><td>${tot.models}</td><td><b>${tot.frames}</b></td><td>${tot.neg}</td><td></td></tr></table></div>`;
+  return `<div class="card scroll"><table><tr><th>Shop</th><th>Models</th><th>Frames</th><th>Below 0</th></tr>
+    ${rows.map(r => `<tr><td>${esc(r.s.name)}</td><td>${r.models}</td><td><b>${r.frames}</b></td><td>${r.neg ? `<span class="tag bad">${r.neg}</span>` : 0}</td></tr>`).join('')}
+    <tr><td><b>All shops</b></td><td>${tot.models}</td><td><b>${tot.frames}</b></td><td>${tot.neg}</td></tr></table></div>`;
 }
 function requestsView(){
   const G = requestGroups().filter(g => isAdmin() || g.uid===S.auth.id || (isMgr() && myShopCodes().includes(g.shop)));
@@ -789,7 +902,7 @@ function exportView(){
       <div class="chkgrid">${S.data.shops.map(x => exChk('exS_' + x.code, sel.some(y => y.code===x.code), esc(x.name))).join('')}</div>
       <p class="row" style="margin:6px 0 0"><button class="btn alt small" data-act="exAll">Select all</button><button class="btn alt small" data-act="exNone">Clear</button></p>`}
       <label>Other columns</label>
-      <div class="chkgrid">${isStaff() ? '' : exChk('exCost', e.cost, 'Cost code')}${exChk('exRsp', e.rsp, 'RSP')}${exChk('exTotal', e.total, 'Total of chosen shops')}${exChk('exType', e.type, 'Type (sun / optical)')}${exChk('exComing', e.coming, 'Coming (in transit)')}</div>
+      <div class="chkgrid">${isStaff() ? '' : exChk('exCost', e.cost, 'Cost code')}${exChk('exRsp', e.rsp, 'RSP')}${exChk('exTotal', e.total, 'Total of chosen shops')}${exChk('exType', e.type, 'Type (sun / optical)')}</div>
       <label>Brand</label><select id="exBrand"><option value="">All brands</option>${brands().map(b => `<option ${e.brand===b?'selected':''}>${esc(b)}</option>`).join('')}</select>
       <label class="chk" style="margin-top:10px"><input type="checkbox" id="exOnly" ${e.only?'checked':''}> Only frames that the chosen shop${sel.length===1?'':'s'} have</label>
       <p class="muted">${sel.length ? `${n} model${n===1?'':'s'} · columns: SKU, Brand, Model, Colour, Size${e.type?', Type':''}${exCost()?', Cost code':''}${e.rsp?', RSP':''}, ${sel.map(x => esc(shortName(x.code))).join(', ')}${e.total && sel.length>1?', Total':''}${e.coming?', Coming':''}` : 'Choose at least one shop.'}</p>
@@ -1126,7 +1239,9 @@ function addLine(k, it, qty){
   saveLines(k);
 }
 function linesForServer(k){
-  return S.lines[k].map(l => {
+  const needs = k==='sold' ? soldNeeds() : [];
+  return S.lines[k].map((l, i) => {
+    if (k==='sold' && l.sku && S.bySku[l.sku] && needs[i].fromQty) return {sku:l.sku, qty:+l.qty, from:l.from, fromQty:needs[i].fromQty};
     if (l.sku && S.bySku[l.sku]) return l.inv ? {sku:l.sku, qty:+l.qty, cost:+l.cost||0} : {sku:l.sku, qty:+l.qty};
     if (!l.inv) return {model:l.model, colour:l.colour, size:l.size, upc:l.upc, desc:l.desc, qty:+l.qty};
     return {model:l.model, colour:l.colour, size:l.size, upc:normUpc(l.upc) || storeUpc(skuKey(l.model, l.colour, l.size)),
@@ -1279,10 +1394,44 @@ async function handleClick(e, t){
       const r = await call('api_login', user, pass, navigator.userAgent);
       // New server: keep the login pass only, never the password. (Old server without passes: legacy fallback until Code.gs is updated.)
       S.auth = r.token ? r : Object.assign({user, pass}, r); S.shop = r.shop; S.tab = 'find';
-      await loadData(); refreshNotif();
+      if (S.auth.role==='Staff'){ S.names = r.names || []; S.pSel = ''; S.needName = true; S.auth.person = ''; sess.set('sf_person', ''); }
+      else { await loadData(); refreshNotif(); }
     } catch(err){ S.auth = null; S.data = null; S.msg.login = {t:'err', s:err.message}; }
-    store.set('sf_auth2', S.auth); S.busy = false; render(); return;
+    saveAuth(); S.busy = false; render(); return;
   }
+  if (a==='sentOk' || a==='sentNo'){
+    const id = t.dataset.id, g = transferGroups().find(x => x.id===id);
+    const what = g ? g.lines.map(l => l.sku + (l.qty > 1 ? ' × ' + l.qty : '')).join(', ') : id;
+    const answer = a==='sentOk' ? await ask(`Confirm ${shortName(g ? g.from : '')} sent ${what} to ${shortName(g ? g.to : '')}?`, null, 'Confirm sent')
+      : await ask(`Say ${what} was NOT sent by ${shortName(g ? g.from : '')}?\nThe owner is told and checks it.`, null, 'Not from us', 'What happened? (required)');
+    if (!answer) return;
+    try { await call('api_confirmSent', S.auth, id, a==='sentOk', a==='sentNo' ? answer : ''); await loadData(); S.msg.find = null; }
+    catch(err){ alert(err.message); }
+    render(); return;
+  }
+  if (a==='gapLoad'){ S.gapFrom = ($('#gapFrom')||{}).value || ''; S.gaps = null; S.msg.gaps = null; S.gapsLoading = true; await loadGaps(); return; }
+  if (a==='gapFix'){
+    const list = S.gaps.gaps.filter(g => S.gapsAll || !g.fixed), g = list[+t.dataset.i];
+    const from = $('#gapSrc' + t.dataset.i).value, qty = parseInt($('#gapQty' + t.dataset.i).value) || 0;
+    if (!await ask(`Transfer ${qty} × ${g.sku} from ${shortName(from)} to ${shortName(g.shop)} now?\nFor the sale on ${g.time}, receipt ${g.rcpt}. ${shortName(from)} confirms it was sent.`, null, 'Transfer')) return;
+    try { const r = await call('api_fixSaleGap', S.auth, g.key, g.sku, g.shop, from, qty, g.rcpt); S.msg.gaps = {t:'ok', s:'Done: ' + r.id}; await loadData(); }
+    catch(err){ S.msg.gaps = {t:'err', s:err.message}; }
+    S.gaps = null; S.gapsLoading = true; await loadGaps(); return;
+  }
+  if (a==='goTake'){ S.tab = 'report'; S.rep = 'take'; if (t.dataset.shop) S.shop = t.dataset.shop; S.tk = null; render(); window.scrollTo(0, 0); return; }
+  if (a==='setName'){
+    const sel = $('#pSel'), inp = $('#pNew');
+    const person = (sel && sel.value && sel.value!=='__new' ? sel.value : (inp ? inp.value : '')).replace(/\s+/g, ' ').trim();
+    if (!person){ S.msg.name = {t:'err', s:'Choose or type your name.'}; return render(); }
+    try {
+      const r = await call('api_setPerson', S.auth, person, navigator.userAgent);
+      S.auth.person = person; sess.set('sf_person', person); S.needName = false; S.msg.name = null;
+      if (!S.data) await loadData(); else render();
+      refreshNotif();
+    } catch(err){ S.msg.name = {t:'err', s:err.message}; }
+    render(); return;
+  }
+  if (a==='chgName'){ S.auth.person = ''; sess.set('sf_person', ''); S.pSel = ''; S.needName = true; render(); loadNames(); return; }
   if (a==='tgLink'){
     // open the window first (in the tap) so iPhone Safari doesn't block it, then point it at the bot
     const w = window.open('', '_blank'); S.busy = true; S.msg.tg = null; render();
@@ -1315,10 +1464,10 @@ async function handleClick(e, t){
     catch(err){ S.msg.push = {t:'err', s:'Could not turn on notifications: ' + (err && err.message || err)}; }
     S.busy = false; render(); return;
   }
-  if (a==='logout'){ unlinkPush(); if (S.auth) call('api_logout', S.auth).catch(() => {}); S.notif = null; S.tg = null; S.tgUrl = null; S.tk = null; S.srv = null; S.auth = null; S.data = null; S.imp = null; store.set('sf_auth2', null); store.set('sf_shop', ''); render(); return; }
+  if (a==='logout'){ unlinkPush(); if (S.auth) call('api_logout', S.auth).catch(() => {}); S.notif = null; S.tg = null; S.tgUrl = null; S.tk = null; S.srv = null; S.auth = null; S.data = null; S.imp = null; S.needName = false; sess.set('sf_person', ''); store.set('sf_auth2', null); store.set('sf_shop', ''); render(); return; }
   if (['approve','reject','received','cancelX'].includes(a)){
     const id = t.dataset.id;
-    const question = {approve:'Approve transfer ' + id + '? The frames come off the sending shop now.', reject:'Reject transfer ' + id + '?',
+    const question = {approve:'Approve transfer ' + id + '? The frames move from the sending shop to the receiving shop now.', reject:'Reject transfer ' + id + '?',
       received:'Confirm the frames in ' + id + ' have arrived? They will be added to the receiving shop.', cancelX:'Cancel transfer request ' + id + '?'}[a];
     const answer = await ask(question, null, {cancelX:'Cancel transfer', reject:'Reject'}[a], {cancelX:'Reason for cancelling', reject:'Reason for rejecting'}[a]);
     if (!answer) return;
@@ -1328,7 +1477,7 @@ async function handleClick(e, t){
       if (a==='received') await call('api_receiveTransfer', S.auth, id);
       if (a==='cancelX') await call('api_cancelTransfer', S.auth, id, answer);
       await loadData();
-      S.msg.xferAct = {t:'ok', s:{approve:'Approved: ' + id + ' is now in transit.', reject:'Rejected ' + id + '.', received:'Received: stock added.', cancelX:'Request cancelled.'}[a]};
+      S.msg.xferAct = {t:'ok', s:{approve:'Approved: ' + id + ' done, stock moved.', reject:'Rejected ' + id + '.', received:'Received: stock added.', cancelX:'Request cancelled.'}[a]};
     } catch(err){ S.msg.xferAct = {t:'err', s:err.message}; }
     S.busy = false; render(); window.scrollTo(0, 0); return;
   }
@@ -1344,7 +1493,8 @@ async function handleClick(e, t){
     if (badNewLines('sold')){ S.msg.sold = {t:'err', s:'New item lines need at least a model, e.g. RB2140.'}; return render(); }
     const n = L.reduce((x, l) => x + (+l.qty||0), 0), groups = {};
     L.forEach((l, i) => { const r = String(l.rcpt).trim(); (groups[r] = groups[r] || []).push(i); });
-    if (!await ask(`Deduct ${n} frame(s) sold today from ${shopName(S.shop)}?\n${Object.keys(groups).length} receipt(s): ${Object.keys(groups).join(', ')}`)) return;
+    const xn = soldNeeds().filter(x => x.fromQty), xq = xn.reduce((a, x) => a + x.fromQty, 0);
+    if (!await ask(`Deduct ${n} frame(s) sold today from ${shopName(S.shop)}?\n${Object.keys(groups).length} receipt(s): ${Object.keys(groups).join(', ')}` + (xq ? `\nWith ${xq} frame(s) transferred in from other shops.` : ''))) return;
     S.busy = true; S.msg.sold = null; render();
     const all = linesForServer('sold'); let saved = 0, done = [], sentIds = [];
     try {
@@ -1505,7 +1655,7 @@ function questionFor(a, t){
 let PEND_DETAILS = '';
 const _ask = ask;
 ask = (text, details, yes, field) => { const d = details || PEND_DETAILS; PEND_DETAILS = ''; return _ask(text, d, yes, field); };
-const NO_WAIT = new Set(['tkOk','tkUndo','tkInc','tkDec','brand','branch','shopPanel','pg','close','io','rep','tkFilter','exAll','exNone','actShow','showOcr','inc','dec','addnew','invClear']);
+const NO_WAIT = new Set(['tkOk','tkUndo','tkInc','tkDec','brand','branch','shopPanel','pg','close','io','rep','tkFilter','exAll','exNone','actShow','showOcr','inc','dec','addnew','invClear','setName','chgName','xfFrom']);
 document.addEventListener('click', async e => {
   if (e.target.closest('#ask')) return;
   const t = e.target.closest('[data-act],[data-open],[data-tab],[data-pick]');
@@ -1548,8 +1698,10 @@ document.addEventListener('change', async e => {
   if (t.id==='only'){ S.onlyStock = t.checked; S.page = 1; renderResults(); }
   if (t.id==='onlyNeg'){ S.onlyNeg = t.checked; S.page = 1; render(); }
   if (t.id==='toShop') S.toShop = t.value;
+  if (t.id==='gapAll'){ S.gapsAll = t.checked; render(); }
+  if (t.id==='pSel'){ S.pSel = t.value; render(); const n = $('#pNew'); if (n) n.focus(); }
   if (t.dataset.f==='count') render();
-  if (t.dataset.f==='cost' || t.dataset.f==='brand'){ const p = window.scrollY; render(); window.scrollTo(0, p); }
+  if (t.dataset.f==='cost' || t.dataset.f==='brand' || t.dataset.f==='from'){ const p = window.scrollY; render(); window.scrollTo(0, p); }
   if (t.id && t.id.indexOf('exS_')===0){ const code = t.id.slice(4), cur = exShops().map(x => x.code);
     S.ex.shops = t.checked ? cur.concat(code) : cur.filter(c => c !== code); saveEx(); render(); }
   const exOpt = {exCost:'cost', exRsp:'rsp', exTotal:'total', exType:'type', exComing:'coming', exOnly:'only'}[t.id];
@@ -1705,6 +1857,7 @@ document.addEventListener('visibilitychange', () => { if (document.visibilitySta
 
 (async function start(){
   if (!S.auth){ render(); return; }
+  if (S.auth.role==='Staff' && !S.auth.person){ S.needName = true; render(); loadNames(); return; }
   try { await loadData(); }
   catch(e){
     if (/password|log in|expired/i.test(e.message)){ S.auth = null; store.set('sf_auth2', null); S.msg.login = {t:'err', s:e.message}; render(); return; }
