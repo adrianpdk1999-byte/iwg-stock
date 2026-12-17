@@ -103,7 +103,8 @@ a.btn{text-decoration:none}
 .newfields{display:grid;grid-template-columns:1.3fr 1fr .7fr;gap:6px;margin-top:6px}
 .newfields input{padding:7px 8px;font-size:14px}
 .newfields .upc{grid-column:1/-1}
-.xfs{margin-top:8px;padding:8px 10px;border-radius:8px;background:var(--warn-bg);color:var(--ink);font-size:14px}
+.line>.wide{grid-column:1/-1}
+.xfs{margin-top:2px;padding:8px 10px;border-radius:8px;background:var(--warn-bg);color:var(--ink);font-size:14px}
 .xfs select{margin-top:6px;padding:7px 8px;font-size:14px}
 .banner{padding:10px 12px;border-radius:10px;margin:0 0 10px;background:var(--warn-bg);border:1px solid var(--warn);font-size:14px}
 .banner.bad{background:var(--bad-bg);border-color:var(--bad)}
@@ -677,11 +678,11 @@ function lineEditor(k, allowNew){
          </div>`;
     const ic = k==='recv' && l.inv ? invFields(l, i, !it) : k==='sold' ? xferPick(l, i, needs[i]) : '';
     const rc = k==='sold' ? `<div class="rcpt"><input placeholder="Receipt no. (required)" value="${esc(l.rcpt||'')}" data-f="rcpt" data-i="${i}" data-k="${k}" class="${S.rcptCheck && !String(l.rcpt||'').trim() ? 'missing' : ''}" autocomplete="off"></div>` : '';
-    return `<div class="line${l.inv && !it && !l.ok ? ' flag' : ''}"><div>${head}${rc}${ic}</div>
+    return `<div class="line${l.inv && !it && !l.ok ? ' flag' : ''}"><div>${head}${rc}</div>
       <div class="qty"><button data-act="dec" data-i="${i}" data-k="${k}">−</button>
         <input value="${l.qty}" inputmode="numeric" data-f="qty" data-i="${i}" data-k="${k}">
         <button data-act="inc" data-i="${i}" data-k="${k}">+</button>
-        <button class="x" data-act="del" data-i="${i}" data-k="${k}" aria-label="Remove">×</button></div></div>`;
+        <button class="x" data-act="del" data-i="${i}" data-k="${k}" aria-label="Remove">×</button></div>${ic ? `<div class="wide">${ic}</div>` : ''}</div>`;
   }).join('');
   const total = L.reduce((a, l) => a + (+l.qty||0), 0);
   return `<div class="sugg"><input id="add" data-k="${k}" placeholder="Type model or scan UPC, then pick" autocomplete="off">
