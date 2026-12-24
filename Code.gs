@@ -10,6 +10,8 @@
  *   Requests  : ID | Requested | Shop | Type (STOCK IN / STOCK OUT / ADJUST) | SKU | Qty | Reason | Status | RequestedBy | DecidedBy | DecidedAt | Details
  *   Transfers : ID | Requested | From | To | SKU | Qty | Status | RequestedBy | Note | ApprovedBy | ApprovedAt | ReceivedBy | ReceivedAt
  *   Log       : Time | Shop | Type | SKU | Qty | Balance | Ref | Staff | Note
+ *   Consigned : Owner | Holder | SKU | Qty | Updated | UpdatedBy   (frames one shop consigned to another; counted in the holder's stock)
+ *   ConsignSales : ID | Time | Holder | Owner | SKU | Qty | Receipt | SoldBy | Status | ConfirmedBy | ConfirmedAt | Note
  *
  * Cost is never sent to the page. Staff see only the cost code: RODENSTICK = 1234567890,
  * and the derived RSP: cost x 4, rounded up to the next RM10.
@@ -38,8 +40,14 @@ var LOG_HEAD = ['Time', 'Shop', 'Type', 'SKU', 'Qty', 'Balance', 'Ref', 'Staff',
 var USER_HEAD = ['UserID', 'Name', 'Shop', 'Password', 'Role', 'Active', 'Adjust'];
 var LOGIN_HEAD = ['Time', 'UserID', 'Name', 'Shop', 'Device', 'Result'];
 var MAX_TRIES = 5, LOCK_MINUTES = 15, PASS_DAYS = 30;
-var TR_HEAD = ['ID', 'Requested', 'From', 'To', 'SKU', 'Qty', 'Status', 'RequestedBy', 'Note', 'ApprovedBy', 'ApprovedAt', 'ReceivedBy', 'ReceivedAt'];
-var T = { ID: 0, REQ: 1, FROM: 2, TO: 3, SKU: 4, QTY: 5, STATUS: 6, BY: 7, NOTE: 8, APPBY: 9, APPAT: 10, RCVBY: 11, RCVAT: 12 };
+var TR_HEAD = ['ID', 'Requested', 'From', 'To', 'SKU', 'Qty', 'Status', 'RequestedBy', 'Note', 'ApprovedBy', 'ApprovedAt', 'ReceivedBy', 'ReceivedAt', 'Kind'];
+var T = { ID: 0, REQ: 1, FROM: 2, TO: 3, SKU: 4, QTY: 5, STATUS: 6, BY: 7, NOTE: 8, APPBY: 9, APPAT: 10, RCVBY: 11, RCVAT: 12, KIND: 13 };
+// Kind: '' normal transfer · CONSIGN (owner sends frames on consignment) · RETURN (holder sends unsold consigned frames back)
+var SHEET_CONS = 'Consigned', SHEET_CONS_SALES = 'ConsignSales';
+var CN_HEAD = ['Owner', 'Holder', 'SKU', 'Qty', 'Updated', 'UpdatedBy'];
+var CN = { OWNER: 0, HOLDER: 1, SKU: 2, QTY: 3, AT: 4, BY: 5 };
+var CS_HEAD = ['ID', 'Time', 'Holder', 'Owner', 'SKU', 'Qty', 'Receipt', 'SoldBy', 'Status', 'ConfirmedBy', 'ConfirmedAt', 'Note'];
+var CS = { ID: 0, T: 1, HOLDER: 2, OWNER: 3, SKU: 4, QTY: 5, RCPT: 6, BY: 7, STATUS: 8, CONFBY: 9, CONFAT: 10, NOTE: 11 };
 var COST_LETTERS = 'RODENSTICK'; // R=1 O=2 D=3 E=4 N=5 S=6 T=7 I=8 C=9 K=0
 // Model prefix -> brand. Add more brands here later (e.g. OO: 'Oakley').
 var BRAND_PREFIX = { RB: 'Ray-Ban', RX: 'Ray-Ban', RJ: 'Ray-Ban', RY: 'Ray-Ban', RW: 'Ray-Ban Meta',
@@ -123,7 +131,8 @@ var API = {
   api_tgStatus: api_tgStatus, api_tgLink: api_tgLink, api_tgCheck: api_tgCheck, api_tgUnlink: api_tgUnlink,
   api_takeState: api_takeState, api_takeStart: api_takeStart, api_takeSave: api_takeSave, api_takeSubmit: api_takeSubmit,
   api_takeCancel: api_takeCancel, api_invoiceCheck: api_invoiceCheck, api_confirmSent: api_confirmSent,
-  api_saleGaps: api_saleGaps, api_fixSaleGap: api_fixSaleGap, api_staffNames: api_staffNames, api_setPerson: api_setPerson, api_serverInfo: api_serverInfo, api_updateServer: api_updateServer
+  api_saleGaps: api_saleGaps, api_fixSaleGap: api_fixSaleGap, api_staffNames: api_staffNames, api_setPerson: api_setPerson,
+  api_confirmConsSale: api_confirmConsSale, api_markConsigned: api_markConsigned, api_consSales: api_consSales, api_serverInfo: api_serverInfo, api_updateServer: api_updateServer
 };
 
 function doPost(e) {
@@ -156,9 +165,16 @@ function setup() {
   sheetOrCreate_(SHEET_LOG, LOG_HEAD);
   sheetOrCreate_(SHEET_USERS, USER_HEAD).getRange('D:D').setNumberFormat('@');
   sheetOrCreate_(SHEET_LOGINS, LOGIN_HEAD);
-  sheetOrCreate_(SHEET_TRANSFERS, TR_HEAD);
+  trSheet_();
   sheetOrCreate_(SHEET_REQ, REQ_HEAD);
   sheetOrCreate_(SHEET_INVOICES, INV_HEAD);
+  sheetOrCreate_(SHEET_CONS, CN_HEAD);
+  sheetOrCreate_(SHEET_CONS_SALES, CS_HEAD);
+}
+function trSheet_() {
+  var sh = sheetOrCreate_(SHEET_TRANSFERS, TR_HEAD);
+  if (String(sh.getRange(1, T.KIND + 1).getValue()) !== 'Kind') sh.getRange(1, T.KIND + 1).setValue('Kind').setFontWeight('bold');
+  return sh;
 }
 
 /* ---------------- normalising ---------------- */
@@ -400,7 +416,7 @@ function cleanLines_(lines) {
     return { sku: l.sku || '', model: l.model, colour: l.colour, size: l.size, upc: l.upc, desc: l.desc, qty: Math.round(Number(l.qty) || 0),
       rcpt: String(l.rcpt || '').trim(), cost: Number(l.cost) > 0 ? Math.round(Number(l.cost) * 100) / 100 : 0,
       brand: String(l.brand || '').slice(0, 40),
-      from: String(l.from || '').trim(), fromQty: Math.max(0, Math.round(Number(l.fromQty) || 0)) };
+      from: String(l.from || '').trim(), fromQty: Math.max(0, Math.round(Number(l.fromQty) || 0)), cons: String(l.cons || '').trim() };
   }).filter(function (l) { return l.qty > 0 && (l.sku || l.model || l.upc); });
 }
 
@@ -581,7 +597,7 @@ function api_tgUnlink(auth) {
  * in appsscript.json (see SETUP.md). Only ever takes Code.gs from this fixed address; the other project
  * files (Index.html, appsscript.json) are kept as they are. If anything fails, the running version stays.
  */
-var SERVER_VERSION = '2026-12-17a';
+var SERVER_VERSION = '2026-12-24a';
 var UPDATE_SOURCE = 'https://raw.githubusercontent.com/adrianpdk1999-byte/iwg-stock/main/Code.gs';
 function verOf_(code) { var m = String(code).match(/var SERVER_VERSION = '([^']+)'/); return m ? m[1] : ''; }
 function scriptApi_(method, path, body) {
@@ -649,13 +665,14 @@ function getData_() {
     var m = transit[t.sku] || (transit[t.sku] = {});
     m[t.to] = (m[t.to] || 0) + t.qty;
   });
+  var cmap = consMap_();
   var items = st.rows.filter(function (r) { return r[C.SKU]; }).map(function (r) {
     var q = {};
     shops.forEach(function (s) { q[s.code] = Number(r[st.col[s.code]]) || 0; });
     var sku = String(r[C.SKU]);
     return { sku: sku, brand: String(r[C.BRAND]), model: String(r[C.MODEL]), colour: String(r[C.COLOUR]),
       size: String(r[C.SIZE]), upc: String(r[C.UPC]), desc: String(r[C.DESC]), photo: String(r[C.PHOTO]),
-      link: String(r[C.LINK] || ''), cost: costCode(r[C.COST]), rsp: rsp(r[C.COST]), qty: q, transit: transit[sku] || {} };
+      link: String(r[C.LINK] || ''), cost: costCode(r[C.COST]), rsp: rsp(r[C.COST]), qty: q, transit: transit[sku] || {}, cons: cmap[sku] || null };
   });
   // open transfers + the most recent closed ones
   var isOpen = function (t) { return t.status === 'PENDING' || t.status === 'IN TRANSIT' || t.status === 'TO CONFIRM'; };
@@ -664,17 +681,18 @@ function getData_() {
   var reqs = requests_(), ropen = reqs.filter(function (r) { return r.status === 'PENDING'; });
   var rclosed = reqs.filter(function (r) { return r.status !== 'PENDING'; }).slice(-80);
   // open transfers also include sale-linked ones waiting for the sending shop
-  return { shops: shops, items: items, transfers: open.concat(closed), requests: ropen.concat(rclosed), takeDue: takeDue_(st), at: new Date().toISOString() };
+  return { shops: shops, items: items, transfers: open.concat(closed), requests: ropen.concat(rclosed), takeDue: takeDue_(st),
+    consOpen: consSales_().filter(function (x) { return x.status === 'TO CONFIRM'; }), at: new Date().toISOString() };
 }
 
 function transfers_() {
-  return rows_(sheetOrCreate_(SHEET_TRANSFERS, TR_HEAD), TR_HEAD.length)
+  return rows_(trSheet_(), TR_HEAD.length)
     .filter(function (r) { return r[T.ID]; })
     .map(function (r) {
       return { id: String(r[T.ID]), requested: fmt_(r[T.REQ]), from: String(r[T.FROM]), to: String(r[T.TO]),
         sku: String(r[T.SKU]), qty: Number(r[T.QTY]) || 0, status: String(r[T.STATUS]), by: String(r[T.BY]),
         note: String(r[T.NOTE] || ''), approvedBy: String(r[T.APPBY] || ''), approvedAt: fmt_(r[T.APPAT]),
-        receivedBy: String(r[T.RCVBY] || ''), receivedAt: fmt_(r[T.RCVAT]) };
+        receivedBy: String(r[T.RCVBY] || ''), receivedAt: fmt_(r[T.RCVAT]), kind: String(r[T.KIND] || '') };
     });
 }
 
@@ -748,16 +766,18 @@ function api_recordSales(auth, lines, note, shop) {
   lines = cleanLines_(lines);
   if (lines.some(function (l) { return !l.rcpt; })) throw new Error('Receipt number is required for every frame sold.');
   lines.forEach(function (l) { if (l.from && l.fromQty) shopFor_({ admin: true }, l.from); });
+  consCheck_(code, lines);
   if (!u.admin && !u.manager) return createRequest_(u, code, 'SOLD', lines, note || '');
   var res = withLock_(function () {
-    var st = loadStock_(), t = new Date(), out = [], xf = saleXfers_();
+    var st = loadStock_(), t = new Date(), out = [], xf = saleXfers_(), cs = consSale_();
     lines.forEach(function (l) {
       var i = resolve_(st, l); if (i < 0) return;
       xf.add(st, out, t, code, i, l.from, l.fromQty, l.rcpt, u.name, u.name);
-      out.push([t, code, 'SOLD', st.rows[i][C.SKU], -l.qty, addQty_(st, i, code, -l.qty), l.rcpt, u.name, note || '']);
+      var cnote = cs.add(t, code, l.cons, String(st.rows[i][C.SKU]), l.qty, l.rcpt, u.name, u.name);
+      out.push([t, code, 'SOLD', st.rows[i][C.SKU], -l.qty, addQty_(st, i, code, -l.qty), l.rcpt, u.name, (note || '') + cnote]);
     });
-    saveStock_(st); log_(out); xf.save();
-    return { saved: lines.length, transfers: xf.ids() };
+    saveStock_(st); log_(out); xf.save(); cs.save();
+    return { saved: lines.length, transfers: xf.ids(), consigned: cs.ids() };
   });
   return res;
 }
@@ -776,11 +796,11 @@ function saleXfers_() {
       var id = ids[from] || (ids[from] = newId_('TR')), sku = st.rows[i][C.SKU];
       out.push([t, from, 'TRANSFER OUT', sku, -q, addQty_(st, i, from, -q), id, who, 'to ' + to + ' (sold there, receipt ' + rcpt + ')']);
       out.push([t, to, 'TRANSFER IN', sku, q, addQty_(st, i, to, q), id, who, 'from ' + from + ' (for sale, receipt ' + rcpt + ')']);
-      rows.push([id, t, from, to, sku, q, 'TO CONFIRM', who, 'Sold at ' + to + ' · receipt ' + rcpt, approver, t, '', '']);
+      rows.push([id, t, from, to, sku, q, 'TO CONFIRM', who, 'Sold at ' + to + ' · receipt ' + rcpt, approver, t, '', '', '']);
     },
     save: function () {
       if (!rows.length) return;
-      var sh = sheetOrCreate_(SHEET_TRANSFERS, TR_HEAD);
+      var sh = trSheet_();
       sh.getRange(sh.getLastRow() + 1, 1, rows.length, TR_HEAD.length).setValues(rows);
       // the sending shop sees a banner in the app (no phone message)
     },
@@ -805,6 +825,143 @@ function api_confirmSent(auth, id, ok, reason) {
   if (info && !ok) queuePush_(users_().filter(function (x) { return x.active && x.admin; }), '⚠️ Transfer disputed · ' + info.from,
     id + ': ' + info.to + ' sold ' + info.skus.join(', ') + ' as from ' + info.from + '.\n' + u.name + ' says it was not sent: ' + reason, true);
   return res;
+}
+
+/* ---------------- consignment ----------------
+ * One shop (the owner) puts frames at another shop (the holder) on consignment. The frames count in the holder's
+ * stock; the Consigned tab remembers how many of them still belong to the owner. Works for any pair of shops.
+ *  - Transfer kind CONSIGN (owner -> holder) adds to it when approved; RETURN (holder -> owner) takes it off.
+ *  - Managers / Admin can also mark or unmark frames already at the holder (no stock moves).
+ *  - A sale at the holder says "own stock" or "consigned from X". A consigned sale lowers the consigned count and
+ *    the owner shop confirms it (banner in the app), like a sale-linked transfer.
+ */
+function consLoad_() {
+  var sh = sheetOrCreate_(SHEET_CONS, CN_HEAD), rows = rows_(sh, CN_HEAD.length), idx = {}, n0 = rows.length, dirty = {};
+  var key = function (o, h, sku) { return o + '|' + h + '|' + sku; };
+  rows.forEach(function (r, i) { if (r[CN.SKU]) idx[key(String(r[CN.OWNER]), String(r[CN.HOLDER]), String(r[CN.SKU]))] = i; });
+  var cn = {
+    rows: rows,
+    get: function (o, h, sku) { var i = idx[key(o, h, sku)]; return i == null ? 0 : Math.max(0, Number(rows[i][CN.QTY]) || 0); },
+    /** consigned at a holder from every owner */
+    at: function (h, sku) {
+      var n = 0;
+      rows.forEach(function (r) { if (String(r[CN.HOLDER]) === h && String(r[CN.SKU]) === sku) n += Math.max(0, Number(r[CN.QTY]) || 0); });
+      return n;
+    },
+    set: function (o, h, sku, q, who) {
+      var k = key(o, h, sku), i = idx[k];
+      if (i == null) { if (!(q > 0)) return; rows.push([o, h, sku, 0, '', '']); i = idx[k] = rows.length - 1; }
+      rows[i][CN.QTY] = Math.max(0, q); rows[i][CN.AT] = new Date(); rows[i][CN.BY] = who || ''; dirty[i] = 1;
+    },
+    add: function (o, h, sku, d, who) { cn.set(o, h, sku, cn.get(o, h, sku) + d, who); },
+    save: function () {
+      Object.keys(dirty).forEach(function (i) { i = Number(i); if (i < n0) sh.getRange(i + 2, 1, 1, CN_HEAD.length).setValues([rows[i]]); });
+      if (rows.length > n0) sh.getRange(n0 + 2, 1, rows.length - n0, CN_HEAD.length).setValues(rows.slice(n0));
+      dirty = {}; n0 = rows.length;
+    }
+  };
+  return cn;
+}
+/** {sku: {holder: {owner: qty}}} for every frame on consignment now. */
+function consMap_() {
+  var m = {};
+  consLoad_().rows.forEach(function (r) {
+    var q = Number(r[CN.QTY]) || 0, sku = String(r[CN.SKU]);
+    if (!(q > 0) || !sku) return;
+    var a = m[sku] || (m[sku] = {}), b = a[String(r[CN.HOLDER])] || (a[String(r[CN.HOLDER])] = {});
+    b[String(r[CN.OWNER])] = q;
+  });
+  return m;
+}
+function consSales_() {
+  return rows_(sheetOrCreate_(SHEET_CONS_SALES, CS_HEAD), CS_HEAD.length).filter(function (r) { return r[CS.ID]; }).map(function (r) {
+    return { id: String(r[CS.ID]), time: fmt_(r[CS.T]), ts: r[CS.T] instanceof Date ? r[CS.T].getTime() : 0, holder: String(r[CS.HOLDER]),
+      owner: String(r[CS.OWNER]), sku: String(r[CS.SKU]), qty: Number(r[CS.QTY]) || 0, rcpt: String(r[CS.RCPT] || ''), by: String(r[CS.BY] || ''),
+      status: String(r[CS.STATUS]), confirmedBy: String(r[CS.CONFBY] || ''), confirmedAt: fmt_(r[CS.CONFAT]), note: String(r[CS.NOTE] || '') };
+  });
+}
+/** Consigned sales collected while saving sales: lowers the consigned count; the owner shop confirms later. */
+function consSale_() {
+  var cn = null, rows = [];
+  return {
+    add: function (t, holder, owner, sku, q, rcpt, who, approver) {
+      if (!owner || owner === holder || !(q > 0)) return '';
+      cn = cn || consLoad_();
+      var have = cn.get(owner, holder, sku);
+      if (have < q) throw new Error(sku + ': only ' + have + ' at ' + holder + ' are consigned from ' + owner + '. Choose "Own stock" or correct the consigned count first.');
+      cn.add(owner, holder, sku, -q, approver);
+      rows.push([newId_('CS'), t, holder, owner, sku, q, rcpt, who, 'TO CONFIRM', '', '', approver && approver !== who ? 'approved by ' + approver : '']);
+      return ' · consigned from ' + owner;
+    },
+    save: function () {
+      if (!rows.length) return;
+      cn.save();
+      var sh = sheetOrCreate_(SHEET_CONS_SALES, CS_HEAD);
+      sh.getRange(sh.getLastRow() + 1, 1, rows.length, CS_HEAD.length).setValues(rows);
+    },
+    ids: function () { return rows.map(function (r) { return r[0]; }); }
+  };
+}
+/** Before a Staff sale goes for approval: are that many consigned frames there? */
+function consCheck_(holder, lines) {
+  var want = {}, cn = null;
+  lines.forEach(function (l) {
+    if (!l.cons) return;
+    if (l.cons === holder) throw new Error('A shop cannot sell its own frames as consigned.');
+    shopFor_({ admin: true }, l.cons);
+    cn = cn || consLoad_();
+    var k = l.cons + '|' + l.sku; want[k] = (want[k] || 0) + l.qty;
+    var have = cn.get(l.cons, holder, String(l.sku));
+    if (want[k] > have) throw new Error(l.sku + ': only ' + have + ' at ' + holder + ' are consigned from ' + l.cons + '.');
+  });
+}
+/** The owner shop confirms a consigned sale (or says it is not right, which alerts the owner of the business). */
+function api_confirmConsSale(auth, id, ok, reason) {
+  var u = checkUser_(auth), info = null;
+  if (!ok) reason = reasonNeeded_(reason, 'saying it is not right');
+  var res = withLock_(function () {
+    var sh = sheetOrCreate_(SHEET_CONS_SALES, CS_HEAD), v = rows_(sh, CS_HEAD.length), k = -1;
+    v.forEach(function (r, i) { if (String(r[CS.ID]) === id) k = i; });
+    if (k < 0 || String(v[k][CS.STATUS]) !== 'TO CONFIRM') throw new Error('Consigned sale ' + id + ' is no longer waiting. Refresh and try again.');
+    var r = v[k];
+    if (!u.admin && allowedShops_(u).indexOf(String(r[CS.OWNER])) < 0) throw new Error('Only ' + r[CS.OWNER] + ' can confirm this consigned sale.');
+    r[CS.STATUS] = ok ? 'CONFIRMED' : 'DISPUTED'; r[CS.CONFBY] = u.name; r[CS.CONFAT] = new Date();
+    if (!ok) r[CS.NOTE] = (r[CS.NOTE] ? r[CS.NOTE] + ' · ' : '') + 'Not right: ' + reason;
+    sh.getRange(k + 2, 1, 1, CS_HEAD.length).setValues([r]);
+    info = { holder: String(r[CS.HOLDER]), owner: String(r[CS.OWNER]), sku: String(r[CS.SKU]), qty: r[CS.QTY], rcpt: String(r[CS.RCPT]) };
+    return { id: id, status: r[CS.STATUS] };
+  });
+  if (!ok) queuePush_(users_().filter(function (x) { return x.active && x.admin; }), '⚠️ Consigned sale disputed · ' + info.owner,
+    id + ': ' + info.holder + ' sold ' + info.sku + ' × ' + info.qty + ' (receipt ' + info.rcpt + ') as consigned from ' + info.owner + '.\n' + u.name + ' says it is not right: ' + reason, true);
+  return res;
+}
+/** Manager / Admin: set how many of a frame at the holder are consigned from the owner (no stock moves). */
+function api_markConsigned(auth, owner, holder, sku, qty) {
+  var u = checkUser_(auth);
+  needManager_(u, 'mark consigned frames');
+  owner = String(owner || ''); holder = String(holder || ''); sku = String(sku || '');
+  shopFor_({ admin: true }, owner); shopFor_({ admin: true }, holder);
+  if (owner === holder) throw new Error('Choose two different shops.');
+  if (!u.admin && allowedShops_(u).indexOf(holder) < 0 && allowedShops_(u).indexOf(owner) < 0) throw new Error('You can only mark consigned frames for your own shops.');
+  qty = Math.round(Number(qty));
+  if (!isFinite(qty) || qty < 0 || qty > 999) throw new Error('Consigned quantity must be a number from 0 to 999.');
+  return withLock_(function () {
+    var st = loadStock_(), i = st.bySku[sku];
+    if (i == null) throw new Error('Not in the stock list: ' + sku);
+    var cn = consLoad_(), was = cn.get(owner, holder, sku), stock = Number(st.rows[i][st.col[holder]]) || 0, others = cn.at(holder, sku) - was;
+    if (qty > was && qty + others > Math.max(0, stock)) throw new Error(holder + ' has ' + stock + ' of ' + sku + (others ? ' (' + others + ' already consigned from other shops)' : '') + ', so it cannot hold ' + qty + ' consigned.');
+    if (qty === was) return { qty: qty, was: was };
+    cn.set(owner, holder, sku, qty, u.name); cn.save();
+    sheet_(SHEET_LOG).appendRow([new Date(), holder, 'CONSIGNED', sku, 0, '', '', u.name, 'consigned from ' + owner + ': ' + was + ' → ' + qty + ' (marked, no stock moved)']);
+    if (!u.admin) queuePush_(users_().filter(function (x) { return x.active && x.admin; }), '🏷️ Consigned frames marked · ' + holder, u.name + ': ' + sku + ' consigned from ' + owner + ' ' + was + ' → ' + qty, true);
+    return { qty: qty, was: was };
+  });
+}
+/** Consigned sales, newest first (report). */
+function api_consSales(auth, since) {
+  checkUser_(auth);
+  var from = since ? new Date(since + 'T00:00:00').getTime() : 0;
+  return { sales: consSales_().filter(function (x) { return !from || x.ts >= from || x.status === 'TO CONFIRM'; }).reverse().slice(0, 1000) };
 }
 
 /** New stock arriving at a shop (from a supplier DO or invoice). inv = {no, date, supplier, force} when read from an invoice. */
@@ -866,25 +1023,32 @@ function api_invoiceCheck(auth, no) {
 }
 
 /** Step 1: a shop asks to send frames to another shop. Stock does not move yet. */
-function api_requestTransfer(auth, toShop, lines, note, shop) {
+function api_requestTransfer(auth, toShop, lines, note, shop, kind) {
   var u = checkUser_(auth), from = shopFor_(u, shop);
   needManager_(u, 'request a transfer');
   if (!toShop || toShop === from) throw new Error('Choose a different shop to send to.');
   shopFor_({ admin: true }, toShop);
+  kind = kind === 'CONSIGN' || kind === 'RETURN' ? kind : '';
   lines = cleanLines_(lines);
   return withLock_(function () {
     var st = loadStock_(), t = new Date();
     var id = newId_('TR');
-    var rows = [];
+    var rows = [], cn = kind === 'RETURN' ? consLoad_() : null, want = {};
     lines.forEach(function (l) {
       var i = resolve_(st, l, false);
       if (i < 0) throw new Error('Not in the stock list: ' + (l.sku || l.model));
-      rows.push([id, t, from, toShop, st.rows[i][C.SKU], l.qty, 'PENDING', u.name, note || '', '', '', '', '']);
+      var sku = String(st.rows[i][C.SKU]);
+      if (cn) {      // only frames that are consigned from that shop can go back as a return
+        want[sku] = (want[sku] || 0) + l.qty;
+        var have = cn.get(toShop, from, sku);
+        if (want[sku] > have) throw new Error(sku + ': only ' + have + ' at ' + from + ' are consigned from ' + toShop + '.');
+      }
+      rows.push([id, t, from, toShop, sku, l.qty, 'PENDING', u.name, note || '', '', '', '', '', kind]);
     });
     if (!rows.length) throw new Error('Add at least one frame.');
-    var sh = sheetOrCreate_(SHEET_TRANSFERS, TR_HEAD);
+    var sh = trSheet_();
     sh.getRange(sh.getLastRow() + 1, 1, rows.length, TR_HEAD.length).setValues(rows);
-    queuePush_(users_().filter(function (x) { return x.active && x.admin; }), 'Approval needed · transfer',
+    queuePush_(users_().filter(function (x) { return x.active && x.admin; }), 'Approval needed · ' + (kind === 'CONSIGN' ? 'consignment' : kind === 'RETURN' ? 'consignment return' : 'transfer'),
       u.name + ': ' + from + ' → ' + toShop + ', ' + rows.length + ' line' + (rows.length === 1 ? '' : 's') + ' (' + id + ')');
     return { id: id, lines: rows.length };
   });
@@ -892,7 +1056,7 @@ function api_requestTransfer(auth, toShop, lines, note, shop) {
 
 /** Runs fn on every row of one transfer that has the expected status, then writes the rows back. */
 function editTransfer_(id, status, fn) {
-  var sh = sheetOrCreate_(SHEET_TRANSFERS, TR_HEAD), v = rows_(sh, TR_HEAD.length), hit = [];
+  var sh = trSheet_(), v = rows_(sh, TR_HEAD.length), hit = [];
   v.forEach(function (r, i) { if (String(r[T.ID]) === id && String(r[T.STATUS]) === status) hit.push(i); });
   if (!hit.length) throw new Error('Transfer ' + id + ' is no longer ' + status.toLowerCase() + '. Refresh and try again.');
   hit.forEach(function (i) { fn(v[i]); });   // all lines first: any error stops before anything is written
@@ -914,16 +1078,26 @@ function api_decideTransfer(auth, id, approve, reason) {
         r[T.NOTE] = (r[T.NOTE] ? r[T.NOTE] + ' · ' : '') + 'Rejected: ' + reason; });
       return { id: id, status: 'REJECTED' };
     }
-    var st = loadStock_(), out = [];
+    var st = loadStock_(), out = [], cn = null;
     editTransfer_(id, 'PENDING', function (r) {
       var i = st.bySku[String(r[T.SKU])];
       if (i == null) throw new Error('SKU not found: ' + r[T.SKU]);
-      var q = Number(r[T.QTY]) || 0;
-      out.push([t, r[T.FROM], 'TRANSFER OUT', r[T.SKU], -q, addQty_(st, i, String(r[T.FROM]), -q), id, u.name, 'to ' + r[T.TO] + ' (approved)']);
-      out.push([t, r[T.TO], 'TRANSFER IN', r[T.SKU], q, addQty_(st, i, String(r[T.TO]), q), id, u.name, 'from ' + r[T.FROM] + ' (approved)']);
+      var q = Number(r[T.QTY]) || 0, kind = String(r[T.KIND] || ''), from = String(r[T.FROM]), to = String(r[T.TO]), sku = String(r[T.SKU]);
+      var tag = kind === 'CONSIGN' ? 'consignment' : kind === 'RETURN' ? 'consignment return' : 'approved';
+      if (kind) {
+        cn = cn || consLoad_();
+        if (kind === 'CONSIGN') cn.add(from, to, sku, q, u.name);
+        else {
+          var have = cn.get(to, from, sku);
+          if (have < q) throw new Error(sku + ': only ' + have + ' at ' + from + ' are still consigned from ' + to + '. Reject this return or correct the consigned count.');
+          cn.add(to, from, sku, -q, u.name);
+        }
+      }
+      out.push([t, from, 'TRANSFER OUT', sku, -q, addQty_(st, i, from, -q), id, u.name, 'to ' + to + ' (' + tag + ')']);
+      out.push([t, to, 'TRANSFER IN', sku, q, addQty_(st, i, to, q), id, u.name, 'from ' + from + ' (' + tag + ')']);
       r[T.STATUS] = 'RECEIVED'; r[T.APPBY] = u.name; r[T.APPAT] = t; r[T.RCVBY] = u.name; r[T.RCVAT] = t;
     });
-    saveStock_(st); log_(out);
+    saveStock_(st); log_(out); if (cn) cn.save();
     return { id: id, status: 'RECEIVED' };
   });
 }
@@ -1086,6 +1260,11 @@ function api_history(auth, sku, limit) {
     out.push({ time: t.requested, ts: Date.parse(t.requested) || 0, shop: t.from, type: 'TRANSFER ' + t.status, qty: '', bal: '',
       ref: t.id, staff: t.by, note: 'to ' + t.to + (t.approvedBy ? ' · ' + t.status.toLowerCase() + ' by ' + t.approvedBy : '') + (t.note ? ' · ' + t.note : '') });
   });
+  consSales_().forEach(function (c) {
+    if (c.sku !== sku) return;
+    out.push({ time: c.time, ts: c.ts, shop: c.holder, type: 'CONSIGNED SALE ' + c.status, qty: '', bal: '', ref: c.id, staff: c.by,
+      note: c.qty + ' consigned from ' + c.owner + ' · receipt ' + c.rcpt + (c.confirmedBy ? ' · ' + c.status.toLowerCase() + ' by ' + c.confirmedBy : '') + (c.note ? ' · ' + c.note : '') });
+  });
   // opening stock: current qty minus everything logged since
   var st = loadStock_(), i = st.bySku[sku];
   if (i != null) {
@@ -1173,7 +1352,7 @@ function createRequest_(u, shop, type, lines, reason) {
       if (i < 0 && type !== 'STOCK IN' && type !== 'SOLD') throw new Error('Not in the stock list: ' + key);
       rows.push([id, t, shop, type, key, Number(l.qty) || 0, reason || '', 'PENDING', u.name, '', '',
         JSON.stringify({ uid: u.id, model: l.model || '', colour: l.colour || '', size: l.size || '', upc: l.upc || '', desc: l.desc || '', rcpt: l.rcpt || '',
-          cost: l.cost || 0, brand: l.brand || '', from: l.from || '', fromQty: l.fromQty || 0 })]);
+          cost: l.cost || 0, brand: l.brand || '', from: l.from || '', fromQty: l.fromQty || 0, cons: l.cons || '' })]);
     });
     if (!rows.length) throw new Error('Add at least one frame.');
     var sh = sheetOrCreate_(SHEET_REQ, REQ_HEAD);
@@ -1192,7 +1371,7 @@ function requests_() {
       var d = {}; try { d = JSON.parse(r[R.DET] || '{}'); } catch (e) {}
       return { id: String(r[R.ID]), requested: fmt_(r[R.REQ]), shop: String(r[R.SHOP]), type: String(r[R.TYPE]), sku: String(r[R.SKU]),
         qty: Number(r[R.QTY]) || 0, reason: String(r[R.REASON] || ''), status: String(r[R.STATUS]), by: String(r[R.BY]), uid: d.uid || '', rcpt: d.rcpt || '',
-        from: d.from || '', fromQty: Number(d.fromQty) || 0,
+        from: d.from || '', fromQty: Number(d.fromQty) || 0, cons: d.cons || '',
         decidedBy: String(r[R.DECBY] || ''), decidedAt: fmt_(r[R.DECAT]) };
     });
 }
@@ -1234,7 +1413,7 @@ function api_decideRequest(auth, id, approve, reason) {
       takeAfterRequest_(id, 'OPEN', 'Rejected by ' + u.name + ': ' + reason + ' · recount the differences and send again');
       return { id: id, status: 'REJECTED' };
     }
-    var st = loadStock_(), out = [], xf = saleXfers_();
+    var st = loadStock_(), out = [], xf = saleXfers_(), cs = consSale_();
     editRequest_(id, function (r) {
       var d = {}; try { d = JSON.parse(r[R.DET] || '{}'); } catch (e) {}
       var shop = String(r[R.SHOP]), type = String(r[R.TYPE]), q = Number(r[R.QTY]) || 0;
@@ -1245,7 +1424,8 @@ function api_decideRequest(auth, id, approve, reason) {
       if (type === 'STOCK IN') { out.push([t, shop, 'RECEIVE', st.rows[i][C.SKU], q, addQty_(st, i, shop, q), id, who, note]); raiseCost_(st, i, d.cost); }
       else if (type === 'SOLD') {
         xf.add(st, out, t, shop, i, d.from, d.fromQty, d.rcpt || id, who, u.name);
-        out.push([t, shop, 'SOLD', st.rows[i][C.SKU], -q, addQty_(st, i, shop, -q), d.rcpt || id, who, note]);
+        var cnote = cs.add(t, shop, d.cons, String(st.rows[i][C.SKU]), q, d.rcpt || id, who, u.name);
+        out.push([t, shop, 'SOLD', st.rows[i][C.SKU], -q, addQty_(st, i, shop, -q), d.rcpt || id, who, note + cnote]);
       }
       else if (type === 'STOCK OUT') out.push([t, shop, 'STOCK OUT', st.rows[i][C.SKU], -q, addQty_(st, i, shop, -q), id, who, note]);
       else if (type === 'STOCK TAKE') {
@@ -1257,7 +1437,7 @@ function api_decideRequest(auth, id, approve, reason) {
       }
       r[R.STATUS] = 'APPROVED'; r[R.DECBY] = u.name; r[R.DECAT] = t;
     });
-    saveStock_(st); log_(out); xf.save();
+    saveStock_(st); log_(out); xf.save(); cs.save();
     takeAfterRequest_(id, 'DONE', null, u.name);
     return { id: id, status: 'APPROVED', moved: out.length };
   });
@@ -1383,8 +1563,16 @@ function api_takeSubmit(auth, id) {
       .filter(function (d) { return d.qty; });
     var n = counted.length, plus = 0, minus = 0;
     diffs.forEach(function (d) { if (d.qty > 0) plus += d.qty; else minus -= d.qty; });
+    // consigned frames: the shelf must still hold at least the consigned ones
+    var cn = consLoad_(), short = [];
+    Object.keys(S.lines).forEach(function (k) {
+      var c = cn.at(shop, k);
+      if (c > 0 && S.lines[k].counted < c) short.push(k + ' (counted ' + S.lines[k].counted + ', consigned ' + c + ')');
+    });
     var summary = n + ' frame' + (n === 1 ? '' : 's') + ' checked · ' + (diffs.length ? diffs.length + ' different (+' + plus + ' / −' + minus + ')' : 'all correct') +
-      (neg.length ? ' · ' + neg.length + ' negative left as is' : '');
+      (neg.length ? ' · ' + neg.length + ' negative left as is' : '') + (short.length ? ' · CONSIGNED SHORT: ' + short.join(', ') : '');
+    if (short.length) queuePush_(users_().filter(function (x) { return x.active && x.admin; }), '⚠️ Consigned frames short · ' + shop,
+      'Stock take ' + id + ' by ' + u.name + ' counted fewer than the consigned frames:\n' + short.join('\n'), true);
     T.rows[ti][TK.SUM] = summary; T.rows[ti][TK.FINBY] = u.name; T.rows[ti][TK.FIN] = new Date();
     var names = {}; shops_().forEach(function (s) { names[s.code] = s.name; });
     if (!diffs.length || u.admin) {
